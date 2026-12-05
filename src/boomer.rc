@@ -1,0 +1,13 @@
+#include <windows.h>
+#include "resource.h"
+
+IDD_HOTKEY DIALOGEX 0, 0, 226, 73
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Boomer hotkey"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Shortcut (for example, Ctrl+Alt+Z or Win+Shift+F9):", -1, 7, 8, 212, 10
+    EDITTEXT IDC_HOTKEY, 7, 22, 212, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "Save", IDOK, 113, 51, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 169, 51, 50, 14
+END

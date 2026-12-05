@@ -1,0 +1,57 @@
+name: Windows build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .\test.bat
+        shell: cmd
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the tag matches the application version
+        shell: pwsh
+        run: |
+          $header = Get-Content src/version.h -Raw
+          if ($header -notmatch '(?m)^#define BOOMER_VERSION L"((?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5}))"\s*$' -or
+              $env:GITHUB_REF_NAME -cne "v$($Matches[1])") {
+            throw "Release tag $env:GITHUB_REF_NAME does not match src/version.h."
+          }
+      - name: Build release executable
+        run: .\build.bat
+        shell: cmd
+      - name: Test release executable and write its checksum
+        shell: pwsh
+        run: |
+          $test = Start-Process -FilePath build/boomer.exe -ArgumentList --self-test -Wait -PassThru
+          if ($test.ExitCode -ne 0) { throw "Release self-test failed ($($test.ExitCode))." }
+          (Get-FileHash build/boomer.exe -Algorithm SHA256).Hash.ToLowerInvariant() |
+            Set-Content -Encoding ascii build/boomer.exe.sha256
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes --latest
+          --title "Boomer for Windows $env:GITHUB_REF_NAME"
+          build/boomer.exe build/boomer.exe.sha256

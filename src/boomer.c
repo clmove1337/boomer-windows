@@ -4,19 +4,20 @@
 // `boomer --daemon [--hotkey=Win+Shift+Z]` stays in the tray and pops up on the hotkey.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
-#define BOOMER_VERSION L"2.2.0"
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dwmapi.h>
 #include <shlobj.h>
-#include <winhttp.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <shellapi.h>
 #include <limits.h>
+#include "version.h"
+#include "update.h"
+#include "resource.h"
 
 static int sw, sh, sx, sy;           // virtual screen size/origin
 static HDC hdcImg, hdcDim, hdcBack;  // screenshot, darkened screenshot, back buffer
@@ -49,10 +50,16 @@ static int new_stroke;               // the next recorded segment starts a strok
 #define IDM_STARTUP 1002
 #define IDM_UPDATE 1003
 #define IDM_EXIT 1004
+#define IDM_HOTKEY 1005
+#define WM_UPDATE_REQUEST (WM_APP + 3)
+#define SETTINGS_KEY L"Software\\Boomer"
+#define DAEMON_CLASS L"boomer-daemon"
 static UINT hotkey_mods = MOD_WIN | MOD_SHIFT;
 static UINT hotkey_vk = 'Z';
 static wchar_t hotkey_label[64] = L"Win+Shift+Z";
-static int custom_hotkey;
+static int hotkey_override;
+static int hotkey_id = 1;
+static int update_busy;
 static HICON tray_icon;
 static int tray_added;
 static UINT wm_taskbar_created;
@@ -535,7 +542,7 @@ static HICON create_tray_icon(void) {
     return icon ? icon : LoadIcon(NULL, IDI_APPLICATION);
 }
 
-static void add_tray_icon(HWND w) {
+static void set_tray_icon(HWND w, DWORD action) {
     if (!daemon) return;
     if (!tray_icon) tray_icon = create_tray_icon();
     NOTIFYICONDATAW nid = {0};
@@ -546,7 +553,7 @@ static void add_tray_icon(HWND w) {
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = tray_icon;
     swprintf(nid.szTip, _countof(nid.szTip), L"boomer (%ls)", hotkey_label);
-    if (Shell_NotifyIconW(NIM_ADD, &nid)) tray_added = 1;
+    if (Shell_NotifyIconW(action, &nid)) tray_added = 1;
 }
 
 static void remove_tray_icon(HWND w) {
@@ -572,7 +579,16 @@ static int is_startup_enabled(void) {
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static int set_startup_enabled(int enable) {
+static int write_setting(const wchar_t *name, DWORD type, const void *value, DWORD size) {
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL)
+        != ERROR_SUCCESS) return 0;
+    LSTATUS result = RegSetValueExW(key, name, 0, type, value, size);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
+}
+
+static int set_startup_shortcut(int enable) {
     wchar_t shortcut_path[MAX_PATH];
     if (!get_startup_shortcut_path(shortcut_path, _countof(shortcut_path))) return 0;
     if (!enable) return DeleteFileW(shortcut_path) || GetLastError() == ERROR_FILE_NOT_FOUND;
@@ -585,20 +601,17 @@ static int set_startup_enabled(int enable) {
     wchar_t *slash = wcsrchr(dir_path, L'\\');
     if (slash) *slash = L'\0';
 
-    wchar_t args[128] = L"--daemon";
-    if (custom_hotkey) swprintf(args, _countof(args), L"--daemon --hotkey=%ls", hotkey_label);
-
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     int need_uninit = SUCCEEDED(hr);
     int ok = 0;
     IShellLinkW *sl = NULL;
     if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl))) {
         IPersistFile *pf = NULL;
-        IShellLinkW_SetPath(sl, exe_path);
-        IShellLinkW_SetArguments(sl, args);
-        IShellLinkW_SetWorkingDirectory(sl, dir_path);
-        IShellLinkW_SetDescription(sl, L"boomer screen zoom daemon");
-        if (SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {
+        if (SUCCEEDED(IShellLinkW_SetPath(sl, exe_path)) &&
+            SUCCEEDED(IShellLinkW_SetArguments(sl, L"--daemon")) &&
+            SUCCEEDED(IShellLinkW_SetWorkingDirectory(sl, dir_path)) &&
+            SUCCEEDED(IShellLinkW_SetDescription(sl, L"boomer screen zoom daemon")) &&
+            SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {
             ok = SUCCEEDED(IPersistFile_Save(pf, shortcut_path, TRUE));
             IPersistFile_Release(pf);
         }
@@ -608,163 +621,12 @@ static int set_startup_enabled(int enable) {
     return ok;
 }
 
-static int parse_version(const char *s, int *maj, int *min_v, int *pat) {
-    if (!s) return 0;
-    if (*s == 'v' || *s == 'V') s++;
-    int vals[3] = {0, 0, 0};
-    for (int i = 0; i < 3; i++) {
-        if (*s < '0' || *s > '9') return 0;
-        int v = 0;
-        while (*s >= '0' && *s <= '9') {
-            if (v > 100000) return 0;
-            v = v * 10 + (*s - '0');
-            s++;
-        }
-        vals[i] = v;
-        if (i < 2) {
-            if (*s != '.') return 0;
-            s++;
-        }
-    }
-    if (maj) *maj = vals[0];
-    if (min_v) *min_v = vals[1];
-    if (pat) *pat = vals[2];
-    return 1;
-}
-
-static int is_newer_version(const char *remote_tag, const wchar_t *local_ver) {
-    char local_ascii[32];
-    int n = WideCharToMultiByte(CP_ACP, 0, local_ver, -1, local_ascii, (int)sizeof(local_ascii), NULL, NULL);
-    if (n <= 0) return 0;
-    int rm = 0, rn = 0, rp = 0, lm = 0, ln = 0, lp = 0;
-    if (!parse_version(remote_tag, &rm, &rn, &rp) || !parse_version(local_ascii, &lm, &ln, &lp)) return 0;
-    if (rm != lm) return rm > lm;
-    if (rn != ln) return rn > ln;
-    return rp > lp;
-}
-
-static char *winhttp_get_bytes(const wchar_t *host, const wchar_t *path, DWORD *out_len) {
-    HINTERNET ses = WinHttpOpen(L"boomer/" BOOMER_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) return NULL;
-    HINTERNET con = WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, NULL, WINHTTP_NO_REFERER,
-                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
-    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    if (req) WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-
-    char *buf = NULL;
-    DWORD cap = 0, len = 0;
-    if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        WinHttpReceiveResponse(req, NULL)) {
-        DWORD status = 0, sz = sizeof(status);
-        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                NULL, &status, &sz, NULL) && status == 200) {
-            DWORD avail = 0;
-            while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
-                if (len + avail + 1 > 16 * 1024 * 1024) { free(buf); buf = NULL; break; }
-                if (len + avail + 1 > cap) {
-                    DWORD ncap = max(cap ? cap * 2 : 8192, len + avail + 1);
-                    char *nbuf = (char *)realloc(buf, ncap);
-                    if (!nbuf) { free(buf); buf = NULL; break; }
-                    buf = nbuf; cap = ncap;
-                }
-                DWORD read = 0;
-                if (!WinHttpReadData(req, buf + len, avail, &read)) { free(buf); buf = NULL; break; }
-                len += read;
-            }
-            if (buf) buf[len] = '\0';
-        }
-    }
-    if (req) WinHttpCloseHandle(req);
-    if (con) WinHttpCloseHandle(con);
-    WinHttpCloseHandle(ses);
-    if (out_len) *out_len = len;
-    return buf;
-}
-
-static int perform_update(HWND w, int interactive) {
-    DWORD json_len = 0;
-    char *json = winhttp_get_bytes(L"api.github.com", L"/repos/clmove1337/boomer-windows/releases/latest", &json_len);
-    if (!json) {
-        if (interactive) MessageBoxW(w, L"Could not check for updates.", L"boomer", MB_ICONERROR);
-        return 0;
-    }
-    char tag[32] = "";
-    const char *p = strstr(json, "\"tag_name\"");
-    if (p) {
-        p = strchr(p + 10, '"');
-        if (p) {
-            p++;
-            size_t i = 0;
-            while (p[i] && p[i] != '"' && i + 1 < sizeof(tag)) { tag[i] = p[i]; i++; }
-            tag[i] = '\0';
-        }
-    }
-    free(json);
-    if (!tag[0]) {
-        if (interactive) MessageBoxW(w, L"Could not read release version.", L"boomer", MB_ICONERROR);
-        return 0;
-    }
-    if (!is_newer_version(tag, BOOMER_VERSION)) {
-        if (interactive) {
-            wchar_t msg[96];
-            swprintf(msg, _countof(msg), L"You are running the latest version (v%ls).", BOOMER_VERSION);
-            MessageBoxW(w, msg, L"boomer", MB_ICONINFORMATION);
-        }
-        return 1;
-    }
-    if (interactive) {
-        wchar_t msg[128];
-        swprintf(msg, _countof(msg), L"boomer %hs is available (current: v%ls).\nUpdate and restart now?", tag, BOOMER_VERSION);
-        if (MessageBoxW(w, msg, L"boomer", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
-    }
-
-    DWORD exe_len = 0;
-    char *exe_bytes = winhttp_get_bytes(L"github.com", L"/clmove1337/boomer-windows/releases/latest/download/boomer.exe", &exe_len);
-    if (!exe_bytes || exe_len < 1024 || exe_bytes[0] != 'M' || exe_bytes[1] != 'Z') {
-        free(exe_bytes);
-        MessageBoxW(w, L"Failed to download boomer.exe update.", L"boomer", MB_ICONERROR);
-        return 0;
-    }
-
-    wchar_t exe_path[MAX_PATH], new_path[MAX_PATH];
-    DWORD plen = GetModuleFileNameW(NULL, exe_path, _countof(exe_path));
-    if (!plen || plen >= _countof(exe_path) - 5) { free(exe_bytes); return 0; }
-    swprintf(new_path, _countof(new_path), L"%ls.new", exe_path);
-
-    HANDLE hf = CreateFileW(new_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD written = 0;
-    int wrote_ok = hf != INVALID_HANDLE_VALUE && WriteFile(hf, exe_bytes, exe_len, &written, NULL) && written == exe_len;
-    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
-    free(exe_bytes);
-    if (!wrote_ok) {
-        DeleteFileW(new_path);
-        MessageBoxW(w, L"Could not write update file (try running as administrator or via install.ps1).", L"boomer", MB_ICONERROR);
-        return 0;
-    }
-
-    wchar_t relaunch[256] = L"";
-    if (daemon) {
-        if (custom_hotkey) swprintf(relaunch, _countof(relaunch), L" --daemon --hotkey=%ls", hotkey_label);
-        else wcscpy_s(relaunch, _countof(relaunch), L" --daemon");
-    }
-    wchar_t cmd[1024];
-    swprintf(cmd, _countof(cmd),
-             L"cmd.exe /c ping -n 2 127.0.0.1 >nul & move /y \"%ls\" \"%ls\" >nul & start \"\" \"%ls\"%ls",
-             new_path, exe_path, exe_path, relaunch);
-
-    STARTUPINFOW si = {sizeof(si)};
-    PROCESS_INFORMATION pi = {0};
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        DeleteFileW(new_path);
-        MessageBoxW(w, L"Could not launch updater.", L"boomer", MB_ICONERROR);
-        return 0;
-    }
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    if (w) DestroyWindow(w);
-    return 1;
+static int toggle_startup(void) {
+    DWORD enabled = !is_startup_enabled();
+    if (!set_startup_shortcut(enabled)) return 0;
+    if (write_setting(L"StartupEnabled", REG_DWORD, &enabled, sizeof(enabled))) return 1;
+    set_startup_shortcut(!enabled);
+    return 0;
 }
 
 static int parse_hotkey(const wchar_t *spec, UINT *mods_out, UINT *vk_out, wchar_t *label_out, size_t label_cap) {
@@ -829,6 +691,132 @@ static int parse_hotkey(const wchar_t *spec, UINT *mods_out, UINT *vk_out, wchar
         wcscat_s(label_out, label_cap, key_name);
     }
     return 1;
+}
+
+static void load_hotkey(void) {
+    wchar_t saved[64];
+    DWORD size = sizeof(saved);
+    if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, L"Hotkey", RRF_RT_REG_SZ, NULL, saved, &size) == ERROR_SUCCESS)
+        parse_hotkey(saved, &hotkey_mods, &hotkey_vk, hotkey_label, _countof(hotkey_label));
+}
+
+static INT_PTR CALLBACK hotkey_dialog(HWND dialog, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog, DWLP_USER, lp);
+        SendDlgItemMessageW(dialog, IDC_HOTKEY, EM_SETLIMITTEXT, _countof(hotkey_label) - 1, 0);
+        SetDlgItemTextW(dialog, IDC_HOTKEY, hotkey_label);
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wp) == IDCANCEL) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (LOWORD(wp) != IDOK) return FALSE;
+    HWND owner = (HWND)GetWindowLongPtrW(dialog, DWLP_USER);
+    wchar_t input[64], label[64];
+    UINT mods, vk;
+    GetDlgItemTextW(dialog, IDC_HOTKEY, input, _countof(input));
+    if (!parse_hotkey(input, &mods, &vk, label, _countof(label))) {
+        MessageBoxW(dialog, L"Enter a modifier and a key, for example Ctrl+Alt+Z.", L"boomer", MB_ICONERROR);
+        return TRUE;
+    }
+    int changed = mods != hotkey_mods || vk != hotkey_vk;
+    int next_id = hotkey_id == 1 ? 2 : 1;
+    if (changed && !RegisterHotKey(owner, next_id, mods | MOD_NOREPEAT, vk)) {
+        MessageBoxW(dialog, L"That shortcut is already taken. Choose another combination.", L"boomer", MB_ICONERROR);
+        return TRUE;
+    }
+    DWORD size = (DWORD)((wcslen(label) + 1) * sizeof(*label));
+    if (!write_setting(L"Hotkey", REG_SZ, label, size)) {
+        if (changed) UnregisterHotKey(owner, next_id);
+        MessageBoxW(dialog, L"Could not save the shortcut.", L"boomer", MB_ICONERROR);
+        return TRUE;
+    }
+    if (changed) {
+        UnregisterHotKey(owner, hotkey_id);
+        hotkey_id = next_id;
+    }
+    hotkey_mods = mods;
+    hotkey_vk = vk;
+    wcscpy_s(hotkey_label, _countof(hotkey_label), label);
+    hotkey_override = 0;
+    set_tray_icon(owner, NIM_MODIFY);
+    EndDialog(dialog, IDOK);
+    return TRUE;
+}
+
+static int start_update_request(HWND w, const wchar_t *tag) {
+    if (update_busy) return 0;
+    update_busy = update_start(w, tag);
+    if (!update_busy) MessageBoxW(w, L"Could not start the update check.", L"boomer", MB_ICONERROR);
+    return update_busy;
+}
+
+static int confirm_update(HWND w, const wchar_t *tag) {
+    wchar_t message[160];
+    swprintf(message, _countof(message), L"Boomer %ls is available (installed: v%ls).\nUpdate and restart?",
+             tag, BOOMER_VERSION);
+    return MessageBoxW(w, message, L"boomer", MB_YESNO | MB_ICONQUESTION) == IDYES;
+}
+
+static int apply_download(HWND w, const UpdateReply *reply) {
+    if (reply->result != UPDATE_STAGED) {
+        MessageBoxW(w, L"Could not download and verify this release. The installed version is unchanged.",
+                    L"boomer", MB_ICONERROR);
+        return 0;
+    }
+    wchar_t arguments[128] = L"";
+    if (daemon) {
+        if (hotkey_override) swprintf(arguments, _countof(arguments), L"--daemon --hotkey=%ls", hotkey_label);
+        else wcscpy_s(arguments, _countof(arguments), L"--daemon");
+    }
+    if (!update_launch(reply, arguments)) {
+        MessageBoxW(w, L"Could not prepare the update. Check that the installation folder is writable.",
+                    L"boomer", MB_ICONERROR);
+        return 0;
+    }
+    return 1;
+}
+
+static void show_update_status(HWND w, enum UpdateResult result) {
+    if (result == UPDATE_CURRENT)
+        MessageBoxW(w, L"No newer release is available (installed: v" BOOMER_VERSION L").",
+                    L"boomer", MB_ICONINFORMATION);
+    else
+        MessageBoxW(w, L"Could not check for updates.", L"boomer", MB_ICONERROR);
+}
+
+static int update_from_command_line(void) {
+    wchar_t current[MAX_PATH];
+    DWORD length = GetModuleFileNameW(NULL, current, _countof(current));
+    if (length && length < _countof(current)) {
+        HWND existing = NULL;
+        while ((existing = FindWindowExW(NULL, existing, DAEMON_CLASS, NULL)) != NULL) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(existing, &pid);
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!process) continue;
+            wchar_t path[MAX_PATH];
+            DWORD size = _countof(path);
+            int same = QueryFullProcessImageNameW(process, 0, path, &size) && !_wcsicmp(current, path);
+            CloseHandle(process);
+            if (same && PostMessageW(existing, WM_UPDATE_REQUEST, 0, 0)) return 0;
+        }
+    }
+    UpdateReply reply;
+    update_request(NULL, &reply);
+    if (reply.result != UPDATE_AVAILABLE) {
+        show_update_status(NULL, reply.result);
+        return reply.result == UPDATE_CURRENT ? 0 : 1;
+    }
+    wchar_t tag[32];
+    wcscpy_s(tag, _countof(tag), reply.tag);
+    if (!confirm_update(NULL, tag)) return 0;
+    update_request(tag, &reply);
+    int ok = apply_download(NULL, &reply);
+    free(reply.data);
+    return ok ? 0 : 1;
 }
 
 static HANDLE make_frame_timer(void) {
@@ -913,13 +901,34 @@ static int animate(double seconds) {
 
 static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (wm_taskbar_created && m == wm_taskbar_created) {
-        add_tray_icon(w);
+        set_tray_icon(w, NIM_ADD);
         return 0;
     }
     switch (m) {
     case WM_HOTKEY:
-        if (!IsWindowVisible(w)) popup(w);
+        if ((int)wp == hotkey_id && !IsWindowVisible(w)) popup(w);
         return 0;
+    case WM_UPDATE_REQUEST:
+        if (daemon) start_update_request(w, NULL);
+        return 0;
+    case WM_UPDATE_RESULT: {
+        UpdateReply *reply = update_take_reply();
+        if (!reply) return 0;
+        if (reply->result == UPDATE_AVAILABLE) {
+            int accepted = confirm_update(w, reply->tag);
+            update_busy = 0;
+            if (accepted) start_update_request(w, reply->tag);
+        } else if (reply->result == UPDATE_STAGED || reply->result == UPDATE_DOWNLOAD_FAILED) {
+            if (apply_download(w, reply)) DestroyWindow(w);
+            update_busy = 0;
+        } else {
+            show_update_status(w, reply->result);
+            update_busy = 0;
+        }
+        free(reply->data);
+        free(reply);
+        return 0;
+    }
     case WM_TRAY:
         if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
             if (!IsWindowVisible(w)) popup(w);
@@ -930,8 +939,10 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 wchar_t zoom_item[80];
                 swprintf(zoom_item, _countof(zoom_item), L"Zoom (%ls)", hotkey_label);
                 AppendMenuW(menu, MF_STRING, IDM_ZOOM, zoom_item);
+                AppendMenuW(menu, MF_STRING, IDM_HOTKEY, L"Change hotkey...");
                 AppendMenuW(menu, MF_STRING | (is_startup_enabled() ? MF_CHECKED : 0), IDM_STARTUP, L"Start with Windows");
-                AppendMenuW(menu, MF_STRING, IDM_UPDATE, L"Check for updates");
+                AppendMenuW(menu, MF_STRING | (update_busy ? MF_GRAYED : 0), IDM_UPDATE,
+                            update_busy ? L"Checking or downloading update..." : L"Check for updates");
                 AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit");
                 GetCursorPos(&pt);
@@ -946,10 +957,13 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == IDM_ZOOM) {
             if (!IsWindowVisible(w)) popup(w);
         } else if (LOWORD(wp) == IDM_STARTUP) {
-            if (!set_startup_enabled(!is_startup_enabled()))
+            if (!toggle_startup())
                 MessageBoxW(w, L"Could not update startup shortcut.", L"boomer", MB_ICONERROR);
+        } else if (LOWORD(wp) == IDM_HOTKEY) {
+            if (DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_HOTKEY), w, hotkey_dialog, (LPARAM)w) == -1)
+                MessageBoxW(w, L"Could not open the hotkey settings.", L"boomer", MB_ICONERROR);
         } else if (LOWORD(wp) == IDM_UPDATE) {
-            perform_update(w, 1);
+            start_update_request(w, NULL);
         } else if (LOWORD(wp) == IDM_EXIT) {
             DestroyWindow(w);
         }
@@ -1055,6 +1069,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        if (daemon) UnregisterHotKey(w, hotkey_id);
         remove_tray_icon(w);
         if (tray_icon) { DestroyIcon(tray_icon); tray_icon = NULL; }
         if (hud_font) { DeleteObject(hud_font); hud_font = NULL; }
@@ -1169,12 +1184,8 @@ static int self_test(void) {
     CHECK(!parse_hotkey(L"Ctrl+", &hm, &hv, hl, _countof(hl)));
     CHECK(!parse_hotkey(L"Ctrl+Alt+Nope", &hm, &hv, hl, _countof(hl)));
     CHECK(!parse_hotkey(L"Ctrl+A+B", &hm, &hv, hl, _countof(hl)));
-    // Version comparison checks.
-    CHECK(is_newer_version("v2.2.1", L"2.2.0"));
-    CHECK(is_newer_version("v3.0.0", L"2.9.9"));
-    CHECK(!is_newer_version("v2.2.0", L"2.2.0"));
-    CHECK(!is_newer_version("v2.1.9", L"2.2.0"));
-    CHECK(!is_newer_version("bad", L"2.2.0"));
+    int update_test = update_self_test();
+    if (update_test) return 10000 + update_test;
     // Exercise both lazy allocation paths and repeated/partial cleanup.
     DWORD before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     for (int pass = 0; pass < 100; pass++) {
@@ -1234,10 +1245,21 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
     int argc, test = 0, do_update = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
+    if (argc == 5 && !wcscmp(argv[1], L"--apply-update")) {
+        int result = update_apply(argv[2], argv[3], argv[4]);
+        LocalFree(argv);
+        return result;
+    }
+    HANDLE update_ready = NULL;
+    load_hotkey();
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--daemon")) daemon = 1;
         else if (!wcscmp(argv[i], L"--self-test")) test = 1;
         else if (!wcscmp(argv[i], L"--update")) do_update = 1;
+        else if (!wcsncmp(argv[i], L"--update-ready=", 15)) {
+            update_ready = update_ready_handle(argv[i] + 15);
+            if (!update_ready) { LocalFree(argv); return 1; }
+        }
         else if (!wcsncmp(argv[i], L"--hotkey=", 9) || !wcscmp(argv[i], L"--hotkey")) {
             const wchar_t *spec = (argv[i][8] == L'=') ? argv[i] + 9 : (i + 1 < argc ? argv[++i] : NULL);
             if (!parse_hotkey(spec, &hotkey_mods, &hotkey_vk, hotkey_label, _countof(hotkey_label))) {
@@ -1245,7 +1267,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
                 MessageBoxW(NULL, L"Invalid --hotkey value. Example: --hotkey=Ctrl+Alt+Z", L"boomer", MB_ICONERROR);
                 return 1;
             }
-            custom_hotkey = 1;
+            hotkey_override = 1;
         } else {
             LocalFree(argv);
             MessageBoxW(NULL, L"Usage: boomer.exe [--daemon] [--hotkey=Win+Shift+Z] [--update] [--self-test]", L"boomer", MB_ICONERROR);
@@ -1254,7 +1276,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
     }
     LocalFree(argv);
     if (test) return self_test();
-    if (do_update) return perform_update(NULL, 1) ? 0 : 1;
+    if (do_update) return update_from_command_line();
     frame_timer = make_frame_timer();
     if (!frame_timer) return 1;
     QueryPerformanceFrequency(&frequency);
@@ -1265,13 +1287,13 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
     wc.lpfnWndProc = wndproc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.lpszClassName = L"boomer";
+    wc.lpszClassName = daemon ? DAEMON_CLASS : L"boomer";
     RegisterClassW(&wc);
-    w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"boomer", L"boomer", WS_POPUP,
+    w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"boomer", WS_POPUP,
                         0, 0, 1, 1, NULL, NULL, inst, NULL);
     if (!w) { CloseHandle(frame_timer); return 1; }
     if (daemon) {
-        if (!RegisterHotKey(w, 1, hotkey_mods | MOD_NOREPEAT, hotkey_vk)) {
+        if (!RegisterHotKey(w, hotkey_id, hotkey_mods | MOD_NOREPEAT, hotkey_vk)) {
             wchar_t err[128];
             swprintf(err, _countof(err), L"%ls is taken (boomer already running?)", hotkey_label);
             MessageBoxW(NULL, err, L"boomer", MB_ICONERROR);
@@ -1279,11 +1301,18 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
             CloseHandle(frame_timer);
             return 1;
         }
-        add_tray_icon(w);
+        set_tray_icon(w, NIM_ADD);
         open_dups(); // warm up the GPU devices so the first popup is instant
         close_dups();
     } else {
         popup(w);
+    }
+    int started = daemon ? tray_added : IsWindowVisible(w);
+    if (update_ready) {
+        if (started) SetEvent(update_ready);
+        CloseHandle(update_ready);
+    } else if (started) {
+        update_cleanup();
     }
     for (;;) {
         // Bound each batch so sustained mouse input cannot starve animation ticks.

@@ -10,12 +10,13 @@ $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\boomer'
 $ExePath = Join-Path $InstallDir 'boomer.exe'
 $StartupDir = [Environment]::GetFolderPath('Startup')
 $ShortcutPath = Join-Path $StartupDir 'boomer.lnk'
+$SettingsPath = 'HKCU:\Software\Boomer'
 
 function Stop-Boomer {
-    $procs = Get-Process -Name 'boomer' -ErrorAction SilentlyContinue
-    if ($procs) {
-        $procs | Stop-Process -Force
-        Start-Sleep -Milliseconds 200
+    foreach ($process in (Get-Process -Name 'boomer' -ErrorAction SilentlyContinue)) {
+        if ($process.Path -ine $ExePath) { continue }
+        Stop-Process -InputObject $process -Force
+        if (!$process.WaitForExit(5000)) { throw "Boomer did not exit: $ExePath" }
     }
 }
 
@@ -35,31 +36,67 @@ if ($Uninstall) {
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-Stop-Boomer
-
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-$TempExe = "$ExePath.tmp"
+$TempExe = "$ExePath.$([Guid]::NewGuid().ToString('N')).tmp"
+$InstallLock = $null
 
 try {
     Write-Host "Downloading boomer.exe from $DownloadUrl..."
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempExe -UseBasicParsing
-    Move-Item -Path $TempExe -Destination $ExePath -Force
+    $InstallLock = [IO.FileStream]::new("$ExePath.update.lock", [IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+
+    $SavedStartup = $null
+    $SavedHotkey = $null
+    $Settings = Get-Item -LiteralPath $SettingsPath -ErrorAction SilentlyContinue
+    if ($Settings) {
+        try {
+            $SavedStartup = $Settings.GetValue('StartupEnabled')
+            $SavedHotkey = $Settings.GetValue('Hotkey')
+        } finally {
+            $Settings.Close()
+        }
+    }
+    $HadShortcut = Test-Path -LiteralPath $ShortcutPath -PathType Leaf
+    $HadInstall = Test-Path -LiteralPath $ExePath -PathType Leaf
+    $EnableStartup = if ($null -ne $SavedStartup) {
+        [bool]$SavedStartup
+    } else {
+        $HadShortcut -or !$HadInstall
+    }
+
+    $Shell = New-Object -ComObject WScript.Shell
+    $Shortcut = $Shell.CreateShortcut($ShortcutPath)
+    Stop-Boomer
+    Move-Item -LiteralPath $TempExe -Destination $ExePath -Force
+    if (!(Test-Path -LiteralPath $SettingsPath)) { New-Item -Path $SettingsPath -Force | Out-Null }
+
+    # Older Boomer versions could save a custom hotkey in the shortcut.
+    if (!$SavedHotkey -and $HadShortcut -and
+        $Shortcut.Arguments -match '--hotkey=(?<Hotkey>[a-zA-Z0-9+]{1,63})(?:\s|$)') {
+        New-ItemProperty -LiteralPath $SettingsPath -Name Hotkey -Value $Matches.Hotkey -PropertyType String -Force |
+            Out-Null
+    }
+    if ($EnableStartup) {
+        $Shortcut.TargetPath = $ExePath
+        $Shortcut.Arguments = '--daemon'
+        $Shortcut.WorkingDirectory = $InstallDir
+        $Shortcut.Description = 'boomer screen zoom daemon'
+        $Shortcut.Save()
+    } elseif ($HadShortcut) {
+        Remove-Item -LiteralPath $ShortcutPath -Force
+    }
+    New-ItemProperty -LiteralPath $SettingsPath -Name StartupEnabled -Value ([int]$EnableStartup) -PropertyType DWord -Force |
+        Out-Null
+
+    Start-Process -FilePath $ExePath -ArgumentList '--daemon'
 } finally {
-    if (Test-Path $TempExe) {
-        Remove-Item -Path $TempExe -Force -ErrorAction SilentlyContinue
+    if ($InstallLock) { $InstallLock.Dispose() }
+    if (Test-Path -LiteralPath $TempExe) {
+        Remove-Item -LiteralPath $TempExe -Force -ErrorAction SilentlyContinue
     }
 }
 
-$Shell = New-Object -ComObject WScript.Shell
-$Shortcut = $Shell.CreateShortcut($ShortcutPath)
-$Shortcut.TargetPath = $ExePath
-$Shortcut.Arguments = '--daemon'
-$Shortcut.WorkingDirectory = $InstallDir
-$Shortcut.Description = 'boomer screen zoom daemon'
-$Shortcut.Save()
-
-Start-Process -FilePath $ExePath -ArgumentList '--daemon'
-
 Write-Host "Installed to: $ExePath"
-Write-Host "Startup shortcut: $ShortcutPath"
-Write-Host 'boomer daemon is running. Press Win+Shift+Z to zoom.'
+if ($EnableStartup) { Write-Host "Startup shortcut: $ShortcutPath" }
+Write-Host 'Boomer was started. The tray icon shows the zoom shortcut.'

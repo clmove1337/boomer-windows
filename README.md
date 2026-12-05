@@ -1,13 +1,13 @@
 ![boomer for Windows](assets/banner.png)
 
 A Windows take on [tsoding/boomer](https://github.com/tsoding/boomer): zoom into your screen, pixelated, with a flashlight.
-It's one C file using Win32, GDI and DXGI, with no dependencies, and builds to a ~170 KB exe.
+It uses Win32, GDI and DXGI and builds to a standalone Windows executable.
 
 ![boomer zooming into its own source code: wheel zoom, drag, flashlight, Esc](assets/demo.gif)
 
 ## Install
 
-Run in PowerShell to download the latest release to `%LOCALAPPDATA%\Programs\boomer\boomer.exe`, add a `--daemon` shortcut to `shell:startup`, and start it immediately:
+Run in PowerShell to download the latest release to `%LOCALAPPDATA%\Programs\boomer\boomer.exe` and start it immediately. The first install enables startup with Windows. Reinstalling keeps your saved hotkey and startup choice.
 
 ```powershell
 irm boomer.clmove.dev | iex
@@ -39,13 +39,19 @@ Run `build\boomer.exe --self-test` to check geometry, cursor-anchored zoom, zoom
 ```bat
 boomer.exe                             :: open once, Esc quits
 boomer.exe --daemon                    :: stay in the tray, pop up on Win+Shift+Z
-boomer.exe --daemon --hotkey=Ctrl+Alt+Z :: custom popup hotkey
+boomer.exe --daemon --hotkey=Ctrl+Alt+Z :: override the saved hotkey for this launch
 boomer.exe --update                    :: check GitHub Releases and update in place
 ```
 
-Boomer zooms a screenshot taken when it opens, like the original, and shows up in screen sharing (Discord, OBS). Each popup takes a fresh screenshot. In `--daemon` mode it adds a system tray icon (left-click to zoom, right-click for Zoom / Start with Windows / Check for updates / Exit).
+Boomer zooms a screenshot taken when it opens, like the original, and shows up in screen sharing (Discord, OBS). Each popup takes a fresh screenshot. In `--daemon` mode, left-click the tray icon to zoom. Right-click it to change the hotkey, toggle startup with Windows, check for updates, or exit.
 
-To start the daemon on login, put a shortcut to `boomer.exe --daemon` into `shell:startup`.
+**Change hotkey** saves the shortcut for this Windows user. **Start with Windows** manages a `boomer.exe --daemon` shortcut in `shell:startup`. Removing the app with `install.ps1 -Uninstall` keeps these preferences for a later reinstall.
+
+The update check and download run in the background when started from the tray. Boomer downloads the executable and its SHA-256 checksum for the selected release, then restores the previous executable if the new version fails to start.
+
+## Release
+
+The Windows workflow runs `test.bat` on pull requests and pushes to `main`. To publish a release, update `src/version.h` and push the matching tag (for example, `v2.2.1`). The workflow tests the release build and publishes `boomer.exe` and `boomer.exe.sha256` together.
 
 ## Controls
 

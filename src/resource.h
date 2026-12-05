@@ -1,0 +1,2 @@
+#define IDD_HOTKEY 101
+#define IDC_HOTKEY 1001
