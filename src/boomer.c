@@ -1,14 +1,18 @@
 // boomer for Windows: zoom into a screenshot of the desktop, pixelated.
-// Drag = pan, Alt+drag = draw, Ctrl+Z = undo last line, wheel = zoom, F = flashlight,
-// Ctrl+wheel = flashlight size, 0 = reset, Q/Esc = quit.
-// `boomer --daemon` stays in the background and pops up instantly on Win+Shift+Z.
+// Drag = pan, Alt+drag = draw, Ctrl+Z = undo, Ctrl+C = copy view, wheel = zoom,
+// F = flashlight, Ctrl+wheel = flashlight size, 0 = reset, Q/Esc = quit.
+// `boomer --daemon [--hotkey=Win+Shift+Z]` stays in the tray and pops up on the hotkey.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
+#define BOOMER_VERSION L"2.2.0"
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dwmapi.h>
+#include <shlobj.h>
+#include <winhttp.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <shellapi.h>
@@ -17,7 +21,7 @@
 static int sw, sh, sx, sy;           // virtual screen size/origin
 static HDC hdcImg, hdcDim, hdcBack;  // screenshot, darkened screenshot, back buffer
 static HDC hdcOrig;                  // unmarked screenshot, saved on the first stroke for undo
-static DWORD *img, *dim;
+static DWORD *img, *dim, *back, *orig;
 static int daemon;
 static int dim_brightness = -1;     // integer multiplier used for the cached pixels
 static double scale = 1;             // zoom
@@ -29,6 +33,8 @@ static int repaint_pending;         // coalesce input updates until the next dis
 static double shade;                 // flashlight darkness, animated 0..1 towards `flashlight`
 static double radius = 200;
 
+#define INK_COLOR RGB(255, 64, 64)
+
 // Undo history: every painted segment in image coordinates, grouped into strokes.
 typedef struct { int x0, y0, x1, y1, width; } Seg;
 static Seg *segs;
@@ -36,6 +42,25 @@ static int nsegs, segcap;
 static int *strokes;                 // index of each stroke's first segment
 static int nstrokes, strokecap;
 static int new_stroke;               // the next recorded segment starts a stroke
+
+// Tray icon and hotkey configuration (daemon mode).
+#define WM_TRAY (WM_APP + 1)
+#define IDM_ZOOM 1001
+#define IDM_STARTUP 1002
+#define IDM_UPDATE 1003
+#define IDM_EXIT 1004
+static UINT hotkey_mods = MOD_WIN | MOD_SHIFT;
+static UINT hotkey_vk = 'Z';
+static wchar_t hotkey_label[64] = L"Win+Shift+Z";
+static int custom_hotkey;
+static HICON tray_icon;
+static int tray_added;
+static UINT wm_taskbar_created;
+
+// Transient HUD toast and shared UI font.
+static HFONT hud_font;
+static wchar_t toast_text[64];
+static ULONGLONG toast_until;
 
 // One Desktop Duplication per monitor; works for fullscreen games where GDI sees black.
 typedef struct {
@@ -108,9 +133,10 @@ static void free_dib(HDC dc) {
 static void free_bufs(void) {
     free_dib(hdcImg); free_dib(hdcDim); free_dib(hdcBack); free_dib(hdcOrig);
     hdcImg = hdcDim = hdcBack = hdcOrig = NULL;
-    img = dim = NULL;
+    img = dim = back = orig = NULL;
     sw = sh = 0;
     repaint_pending = 0;
+    toast_until = 0;
     // Marks belong to one screenshot.
     free(segs); free(strokes);
     segs = NULL; strokes = NULL;
@@ -120,7 +146,6 @@ static void free_bufs(void) {
 // Follow the current monitor layout: allocate buffers and size the window to it.
 // Buffers are always free here (hide frees them). Returns 0 if they could not be allocated.
 static int fit_screen(HWND w) {
-    DWORD *back;
     sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     hdcImg = make_dib(sw, sh, &img);
@@ -287,9 +312,7 @@ static DWORD darken(DWORD pixel, DWORD brightness) {
            ((pixel & 0x00ff00) * brightness >> 8 & 0x00ff00);
 }
 
-#define INK RGB(255, 64, 64)
-
-// Paint segments [from, to) into the screenshot, reusing the pen while the width stays the same.
+// Paint segments [from, to) into the screenshot, reusing the pen while width stays the same.
 static void paint_segs(int from, int to) {
     HPEN pen = NULL;
     HGDIOBJ old = NULL;
@@ -297,7 +320,7 @@ static void paint_segs(int from, int to) {
     for (int i = from; i < to; i++) {
         Seg *s = &segs[i];
         if (!pen || s->width != width) {
-            HPEN p = CreatePen(PS_SOLID, s->width, INK);
+            HPEN p = CreatePen(PS_SOLID, s->width, INK_COLOR);
             if (!p) continue;
             HGDIOBJ prev = SelectObject(hdcImg, p);
             if (!prev || prev == HGDI_ERROR) { DeleteObject(p); continue; }
@@ -309,7 +332,7 @@ static void paint_segs(int from, int to) {
         MoveToEx(hdcImg, s->x0, s->y0, NULL);
         LineTo(hdcImg, s->x1, s->y1);
         // LineTo excludes its final pixel; also make a click without movement visible.
-        SetPixelV(hdcImg, s->x1, s->y1, INK);
+        SetPixelV(hdcImg, s->x1, s->y1, INK_COLOR);
     }
     if (pen) {
         SelectObject(hdcImg, old);
@@ -334,12 +357,12 @@ static int grow(void **p, int *cap, size_t size, int need) {
 // Start an undoable stroke. The first one saves the unmarked screenshot to restore from.
 static int begin_stroke(void) {
     if (!hdcOrig) {
-        DWORD *bits;
-        hdcOrig = make_dib(sw, sh, &bits);
+        hdcOrig = make_dib(sw, sh, &orig);
         if (!hdcOrig) return 0;
         if (!BitBlt(hdcOrig, 0, 0, sw, sh, hdcImg, 0, 0, SRCCOPY)) {
             free_dib(hdcOrig);
             hdcOrig = NULL;
+            orig = NULL;
             return 0;
         }
     }
@@ -359,7 +382,6 @@ static int undo_stroke(void) {
 }
 
 // Paint into the screenshot so marks naturally follow zoom/pan and the flashlight.
-// The pen is roughly three screen pixels wide at the zoom where it is drawn.
 // Segments are only drawn once recorded, so everything on screen can be undone.
 static void draw_line(int x0, int y0, int x1, int y1) {
     double ax = vx + x0 / scale, ay = vy + y0 / scale;
@@ -377,6 +399,436 @@ static void draw_line(int x0, int y0, int x1, int y1) {
     Seg s = {(int)lround(ax), (int)lround(ay), (int)lround(bx), (int)lround(by), width};
     segs[nsegs++] = s;
     paint_segs(nsegs - 1, nsegs);
+}
+
+static void show_toast(const wchar_t *msg) {
+    wcsncpy_s(toast_text, _countof(toast_text), msg, _TRUNCATE);
+    toast_until = GetTickCount64() + 1200;
+}
+
+static void render_scene(void) {
+    if (!hdcBack) return;
+    PatBlt(hdcBack, 0, 0, sw, sh, BLACKNESS);
+    if (shade == 0) blit(hdcBack, hdcImg);
+    if (shade > 0) { // darkened copy everywhere, then the normal image inside the circle
+        HRGN r = CreateEllipticRgn(mx - (int)radius, my - (int)radius, mx + (int)radius, my + (int)radius);
+        DWORD k = (DWORD)(256 - shade * 192); // 256 = 100%, 64 = 25% brightness
+        // Different animation values can produce the same integer pixels.
+        if (dim_brightness != (int)k) {
+            GdiFlush(); // finish GDI access before touching DIB memory
+            for (size_t i = 0; i < (size_t)sh * sw; i++)
+                dim[i] = darken(img[i], k);
+            dim_brightness = (int)k;
+        }
+        blit(hdcBack, hdcDim);
+        SelectClipRgn(hdcBack, r);
+        blit(hdcBack, hdcImg);
+        SelectClipRgn(hdcBack, NULL);
+        DeleteObject(r);
+    }
+}
+
+static int copy_view_to_clipboard(HWND w) {
+    if (!hdcBack || !back || sw <= 0 || sh <= 0) return 0;
+    render_scene();
+    GdiFlush();
+    size_t row_bytes = (size_t)sw * 4;
+    size_t img_bytes = row_bytes * (size_t)sh;
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + img_bytes);
+    if (!hmem) return 0;
+    BYTE *ptr = (BYTE *)GlobalLock(hmem);
+    if (!ptr) { GlobalFree(hmem); return 0; }
+    BITMAPINFOHEADER bi = {0};
+    bi.biSize = sizeof(bi);
+    bi.biWidth = sw;
+    bi.biHeight = sh; // bottom-up DIB for maximum app compatibility
+    bi.biPlanes = 1;
+    bi.biBitCount = 32;
+    bi.biCompression = BI_RGB;
+    bi.biSizeImage = (DWORD)img_bytes;
+    memcpy(ptr, &bi, sizeof(bi));
+    BYTE *dst = ptr + sizeof(bi);
+    for (int y = 0; y < sh; y++)
+        memcpy(dst + (size_t)y * row_bytes, back + (size_t)(sh - 1 - y) * sw, row_bytes);
+    GlobalUnlock(hmem);
+    if (!OpenClipboard(w)) { GlobalFree(hmem); return 0; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_DIB, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return 0;
+    }
+    CloseClipboard();
+    return 1;
+}
+
+static void ensure_hud_font(void) {
+    if (!hud_font) {
+        hud_font = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    }
+}
+
+static void draw_pill(HDC dc, int x, int y, int w, int h) {
+    HBRUSH bg = CreateSolidBrush(RGB(24, 24, 28));
+    HPEN border = CreatePen(PS_SOLID, 1, RGB(80, 80, 92));
+    HGDIOBJ ob = bg ? SelectObject(dc, bg) : NULL;
+    HGDIOBJ op = border ? SelectObject(dc, border) : NULL;
+    RoundRect(dc, x, y, x + w, y + h, 10, 10);
+    if (op && op != HGDI_ERROR) SelectObject(dc, op);
+    if (ob && ob != HGDI_ERROR) SelectObject(dc, ob);
+    if (border) DeleteObject(border);
+    if (bg) DeleteObject(bg);
+}
+
+static void draw_hud(HDC dc) {
+    if (!toast_until || GetTickCount64() >= toast_until) return;
+    ensure_hud_font();
+    HGDIOBJ old_font = hud_font ? SelectObject(dc, hud_font) : NULL;
+    int old_bk = SetBkMode(dc, TRANSPARENT);
+    COLORREF old_tc = SetTextColor(dc, RGB(240, 240, 245));
+
+    SIZE sz = {0};
+    GetTextExtentPoint32W(dc, toast_text, (int)wcslen(toast_text), &sz);
+    int pad_x = 14, pad_y = 7;
+    int boxw = sz.cx + pad_x * 2;
+    int boxh = sz.cy + pad_y * 2;
+    int prim_w = GetSystemMetrics(SM_CXSCREEN);
+    int bx = -sx + (prim_w - boxw) / 2;
+    int by = -sy + 20;
+    if (bx < 8) bx = 8;
+    if (by < 8) by = 8;
+    draw_pill(dc, bx, by, boxw, boxh);
+    TextOutW(dc, bx + pad_x, by + pad_y, toast_text, (int)wcslen(toast_text));
+
+    SetTextColor(dc, old_tc);
+    SetBkMode(dc, old_bk);
+    if (old_font && old_font != HGDI_ERROR) SelectObject(dc, old_font);
+}
+
+static HICON create_tray_icon(void) {
+    BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), 16, -16, 1, 32, BI_RGB}};
+    DWORD *bits = NULL;
+    HBITMAP color_bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!color_bmp || !bits) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return LoadIcon(NULL, IDI_APPLICATION);
+    }
+    memset(bits, 0, 16 * 16 * sizeof(DWORD));
+    // Draw a crisp 16x16 magnifying glass (BGRA with alpha).
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            double dx = x - 6.0, dy = y - 6.0;
+            double d = hypot(dx, dy);
+            if (d >= 3.2 && d <= 5.2) bits[y * 16 + x] = 0xFFFFFFFF;
+            else if (d < 3.2) bits[y * 16 + x] = 0x55409CFF;
+            else if (x >= 9 && y >= 9 && abs(x - y) <= 1 && x <= 14 && y <= 14)
+                bits[y * 16 + x] = 0xFFFF4040;
+        }
+    }
+    HBITMAP mask_bmp = CreateBitmap(16, 16, 1, 1, NULL);
+    ICONINFO ii = { TRUE, 0, 0, mask_bmp, color_bmp };
+    HICON icon = mask_bmp ? CreateIconIndirect(&ii) : NULL;
+    if (mask_bmp) DeleteObject(mask_bmp);
+    DeleteObject(color_bmp);
+    return icon ? icon : LoadIcon(NULL, IDI_APPLICATION);
+}
+
+static void add_tray_icon(HWND w) {
+    if (!daemon) return;
+    if (!tray_icon) tray_icon = create_tray_icon();
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = w;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = tray_icon;
+    swprintf(nid.szTip, _countof(nid.szTip), L"boomer (%ls)", hotkey_label);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) tray_added = 1;
+}
+
+static void remove_tray_icon(HWND w) {
+    if (!tray_added) return;
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = w;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    tray_added = 0;
+}
+
+static int get_startup_shortcut_path(wchar_t *out, size_t cap) {
+    wchar_t dir[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, 0, dir))) return 0;
+    return swprintf(out, cap, L"%ls\\boomer.lnk", dir) > 0;
+}
+
+static int is_startup_enabled(void) {
+    wchar_t path[MAX_PATH];
+    if (!get_startup_shortcut_path(path, _countof(path))) return 0;
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static int set_startup_enabled(int enable) {
+    wchar_t shortcut_path[MAX_PATH];
+    if (!get_startup_shortcut_path(shortcut_path, _countof(shortcut_path))) return 0;
+    if (!enable) return DeleteFileW(shortcut_path) || GetLastError() == ERROR_FILE_NOT_FOUND;
+
+    wchar_t exe_path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exe_path, _countof(exe_path));
+    if (!len || len >= _countof(exe_path)) return 0;
+    wchar_t dir_path[MAX_PATH];
+    wcscpy_s(dir_path, _countof(dir_path), exe_path);
+    wchar_t *slash = wcsrchr(dir_path, L'\\');
+    if (slash) *slash = L'\0';
+
+    wchar_t args[128] = L"--daemon";
+    if (custom_hotkey) swprintf(args, _countof(args), L"--daemon --hotkey=%ls", hotkey_label);
+
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int need_uninit = SUCCEEDED(hr);
+    int ok = 0;
+    IShellLinkW *sl = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl))) {
+        IPersistFile *pf = NULL;
+        IShellLinkW_SetPath(sl, exe_path);
+        IShellLinkW_SetArguments(sl, args);
+        IShellLinkW_SetWorkingDirectory(sl, dir_path);
+        IShellLinkW_SetDescription(sl, L"boomer screen zoom daemon");
+        if (SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {
+            ok = SUCCEEDED(IPersistFile_Save(pf, shortcut_path, TRUE));
+            IPersistFile_Release(pf);
+        }
+        IShellLinkW_Release(sl);
+    }
+    if (need_uninit) CoUninitialize();
+    return ok;
+}
+
+static int parse_version(const char *s, int *maj, int *min_v, int *pat) {
+    if (!s) return 0;
+    if (*s == 'v' || *s == 'V') s++;
+    int vals[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        if (*s < '0' || *s > '9') return 0;
+        int v = 0;
+        while (*s >= '0' && *s <= '9') {
+            if (v > 100000) return 0;
+            v = v * 10 + (*s - '0');
+            s++;
+        }
+        vals[i] = v;
+        if (i < 2) {
+            if (*s != '.') return 0;
+            s++;
+        }
+    }
+    if (maj) *maj = vals[0];
+    if (min_v) *min_v = vals[1];
+    if (pat) *pat = vals[2];
+    return 1;
+}
+
+static int is_newer_version(const char *remote_tag, const wchar_t *local_ver) {
+    char local_ascii[32];
+    int n = WideCharToMultiByte(CP_ACP, 0, local_ver, -1, local_ascii, (int)sizeof(local_ascii), NULL, NULL);
+    if (n <= 0) return 0;
+    int rm = 0, rn = 0, rp = 0, lm = 0, ln = 0, lp = 0;
+    if (!parse_version(remote_tag, &rm, &rn, &rp) || !parse_version(local_ascii, &lm, &ln, &lp)) return 0;
+    if (rm != lm) return rm > lm;
+    if (rn != ln) return rn > ln;
+    return rp > lp;
+}
+
+static char *winhttp_get_bytes(const wchar_t *host, const wchar_t *path, DWORD *out_len) {
+    HINTERNET ses = WinHttpOpen(L"boomer/" BOOMER_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return NULL;
+    HINTERNET con = WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    if (req) WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    char *buf = NULL;
+    DWORD cap = 0, len = 0;
+    if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, NULL)) {
+        DWORD status = 0, sz = sizeof(status);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                NULL, &status, &sz, NULL) && status == 200) {
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
+                if (len + avail + 1 > 16 * 1024 * 1024) { free(buf); buf = NULL; break; }
+                if (len + avail + 1 > cap) {
+                    DWORD ncap = max(cap ? cap * 2 : 8192, len + avail + 1);
+                    char *nbuf = (char *)realloc(buf, ncap);
+                    if (!nbuf) { free(buf); buf = NULL; break; }
+                    buf = nbuf; cap = ncap;
+                }
+                DWORD read = 0;
+                if (!WinHttpReadData(req, buf + len, avail, &read)) { free(buf); buf = NULL; break; }
+                len += read;
+            }
+            if (buf) buf[len] = '\0';
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+static int perform_update(HWND w, int interactive) {
+    DWORD json_len = 0;
+    char *json = winhttp_get_bytes(L"api.github.com", L"/repos/clmove1337/boomer-windows/releases/latest", &json_len);
+    if (!json) {
+        if (interactive) MessageBoxW(w, L"Could not check for updates.", L"boomer", MB_ICONERROR);
+        return 0;
+    }
+    char tag[32] = "";
+    const char *p = strstr(json, "\"tag_name\"");
+    if (p) {
+        p = strchr(p + 10, '"');
+        if (p) {
+            p++;
+            size_t i = 0;
+            while (p[i] && p[i] != '"' && i + 1 < sizeof(tag)) { tag[i] = p[i]; i++; }
+            tag[i] = '\0';
+        }
+    }
+    free(json);
+    if (!tag[0]) {
+        if (interactive) MessageBoxW(w, L"Could not read release version.", L"boomer", MB_ICONERROR);
+        return 0;
+    }
+    if (!is_newer_version(tag, BOOMER_VERSION)) {
+        if (interactive) {
+            wchar_t msg[96];
+            swprintf(msg, _countof(msg), L"You are running the latest version (v%ls).", BOOMER_VERSION);
+            MessageBoxW(w, msg, L"boomer", MB_ICONINFORMATION);
+        }
+        return 1;
+    }
+    if (interactive) {
+        wchar_t msg[128];
+        swprintf(msg, _countof(msg), L"boomer %hs is available (current: v%ls).\nUpdate and restart now?", tag, BOOMER_VERSION);
+        if (MessageBoxW(w, msg, L"boomer", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+    }
+
+    DWORD exe_len = 0;
+    char *exe_bytes = winhttp_get_bytes(L"github.com", L"/clmove1337/boomer-windows/releases/latest/download/boomer.exe", &exe_len);
+    if (!exe_bytes || exe_len < 1024 || exe_bytes[0] != 'M' || exe_bytes[1] != 'Z') {
+        free(exe_bytes);
+        MessageBoxW(w, L"Failed to download boomer.exe update.", L"boomer", MB_ICONERROR);
+        return 0;
+    }
+
+    wchar_t exe_path[MAX_PATH], new_path[MAX_PATH];
+    DWORD plen = GetModuleFileNameW(NULL, exe_path, _countof(exe_path));
+    if (!plen || plen >= _countof(exe_path) - 5) { free(exe_bytes); return 0; }
+    swprintf(new_path, _countof(new_path), L"%ls.new", exe_path);
+
+    HANDLE hf = CreateFileW(new_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD written = 0;
+    int wrote_ok = hf != INVALID_HANDLE_VALUE && WriteFile(hf, exe_bytes, exe_len, &written, NULL) && written == exe_len;
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    free(exe_bytes);
+    if (!wrote_ok) {
+        DeleteFileW(new_path);
+        MessageBoxW(w, L"Could not write update file (try running as administrator or via install.ps1).", L"boomer", MB_ICONERROR);
+        return 0;
+    }
+
+    wchar_t relaunch[256] = L"";
+    if (daemon) {
+        if (custom_hotkey) swprintf(relaunch, _countof(relaunch), L" --daemon --hotkey=%ls", hotkey_label);
+        else wcscpy_s(relaunch, _countof(relaunch), L" --daemon");
+    }
+    wchar_t cmd[1024];
+    swprintf(cmd, _countof(cmd),
+             L"cmd.exe /c ping -n 2 127.0.0.1 >nul & move /y \"%ls\" \"%ls\" >nul & start \"\" \"%ls\"%ls",
+             new_path, exe_path, exe_path, relaunch);
+
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {0};
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        DeleteFileW(new_path);
+        MessageBoxW(w, L"Could not launch updater.", L"boomer", MB_ICONERROR);
+        return 0;
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (w) DestroyWindow(w);
+    return 1;
+}
+
+static int parse_hotkey(const wchar_t *spec, UINT *mods_out, UINT *vk_out, wchar_t *label_out, size_t label_cap) {
+    if (!spec || !*spec) return 0;
+    UINT mods = 0, vk = 0;
+    wchar_t key_name[24] = L"";
+    const wchar_t *p = spec;
+    while (*p) {
+        while (*p == L' ' || *p == L'\t') p++;
+        const wchar_t *start = p;
+        while (*p && *p != L'+') p++;
+        const wchar_t *end = p;
+        while (end > start && (end[-1] == L' ' || end[-1] == L'\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len == 0 || len >= 24) return 0;
+        wchar_t tok[24];
+        for (size_t i = 0; i < len; i++) {
+            wchar_t c = start[i];
+            tok[i] = (c >= L'a' && c <= L'z') ? (wchar_t)(c - L'a' + L'A') : c;
+        }
+        tok[len] = L'\0';
+        if (!wcscmp(tok, L"WIN") || !wcscmp(tok, L"SUPER")) mods |= MOD_WIN;
+        else if (!wcscmp(tok, L"CTRL") || !wcscmp(tok, L"CONTROL")) mods |= MOD_CONTROL;
+        else if (!wcscmp(tok, L"SHIFT")) mods |= MOD_SHIFT;
+        else if (!wcscmp(tok, L"ALT")) mods |= MOD_ALT;
+        else {
+            if (vk) return 0; // only one primary key allowed
+            if (len == 1 && ((tok[0] >= L'A' && tok[0] <= L'Z') || (tok[0] >= L'0' && tok[0] <= L'9'))) {
+                vk = (UINT)tok[0];
+                key_name[0] = tok[0]; key_name[1] = L'\0';
+            } else if (tok[0] == L'F' && len >= 2 && len <= 3) {
+                int fn = 0;
+                for (size_t i = 1; i < len; i++) {
+                    if (tok[i] < L'0' || tok[i] > L'9') return 0;
+                    fn = fn * 10 + (tok[i] - L'0');
+                }
+                if (fn < 1 || fn > 24) return 0;
+                vk = (UINT)(VK_F1 + fn - 1);
+                swprintf(key_name, _countof(key_name), L"F%d", fn);
+            } else if (!wcscmp(tok, L"SPACE")) { vk = VK_SPACE; wcscpy_s(key_name, _countof(key_name), L"Space"); }
+            else if (!wcscmp(tok, L"TAB")) { vk = VK_TAB; wcscpy_s(key_name, _countof(key_name), L"Tab"); }
+            else if (!wcscmp(tok, L"INSERT")) { vk = VK_INSERT; wcscpy_s(key_name, _countof(key_name), L"Insert"); }
+            else if (!wcscmp(tok, L"DELETE")) { vk = VK_DELETE; wcscpy_s(key_name, _countof(key_name), L"Delete"); }
+            else if (!wcscmp(tok, L"HOME")) { vk = VK_HOME; wcscpy_s(key_name, _countof(key_name), L"Home"); }
+            else if (!wcscmp(tok, L"END")) { vk = VK_END; wcscpy_s(key_name, _countof(key_name), L"End"); }
+            else return 0;
+        }
+        if (*p == L'+') {
+            p++;
+            if (!*p) return 0; // trailing '+'
+        }
+    }
+    if (!mods || !vk) return 0;
+    if (mods_out) *mods_out = mods;
+    if (vk_out) *vk_out = vk;
+    if (label_out && label_cap) {
+        label_out[0] = L'\0';
+        if (mods & MOD_WIN) wcscat_s(label_out, label_cap, L"Win+");
+        if (mods & MOD_CONTROL) wcscat_s(label_out, label_cap, L"Ctrl+");
+        if (mods & MOD_SHIFT) wcscat_s(label_out, label_cap, L"Shift+");
+        if (mods & MOD_ALT) wcscat_s(label_out, label_cap, L"Alt+");
+        wcscat_s(label_out, label_cap, key_name);
+    }
+    return 1;
 }
 
 static HANDLE make_frame_timer(void) {
@@ -418,6 +870,7 @@ static void popup(HWND w) {
     scale = 1;
     vx = vy = 0;
     dragging = drawing = closing = 0;
+    toast_until = 0;
     if (GetCursorPos(&cursor) && ScreenToClient(w, &cursor)) { mx = cursor.x; my = cursor.y; }
     repaint_pending = 1;
     ShowWindow(w, SW_SHOW);
@@ -435,6 +888,10 @@ static void hide(HWND w) {
 static int animate(double seconds) {
     double t = seconds / 0.0156, k;
     int moving = 0;
+    if (toast_until && GetTickCount64() >= toast_until) {
+        toast_until = 0;
+        moving = 1;
+    }
     if (shade != flashlight) { // flashlight fade in/out
         shade += (flashlight - shade) * (1 - pow(0.75, t));
         if (fabs(flashlight - shade) <= 1e-3) shade = flashlight;
@@ -455,9 +912,47 @@ static int animate(double seconds) {
 }
 
 static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (wm_taskbar_created && m == wm_taskbar_created) {
+        add_tray_icon(w);
+        return 0;
+    }
     switch (m) {
     case WM_HOTKEY:
         if (!IsWindowVisible(w)) popup(w);
+        return 0;
+    case WM_TRAY:
+        if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+            if (!IsWindowVisible(w)) popup(w);
+        } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+            HMENU menu = CreatePopupMenu();
+            if (menu) {
+                POINT pt;
+                wchar_t zoom_item[80];
+                swprintf(zoom_item, _countof(zoom_item), L"Zoom (%ls)", hotkey_label);
+                AppendMenuW(menu, MF_STRING, IDM_ZOOM, zoom_item);
+                AppendMenuW(menu, MF_STRING | (is_startup_enabled() ? MF_CHECKED : 0), IDM_STARTUP, L"Start with Windows");
+                AppendMenuW(menu, MF_STRING, IDM_UPDATE, L"Check for updates");
+                AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit");
+                GetCursorPos(&pt);
+                SetForegroundWindow(w);
+                TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, w, NULL);
+                PostMessageW(w, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+            }
+        }
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDM_ZOOM) {
+            if (!IsWindowVisible(w)) popup(w);
+        } else if (LOWORD(wp) == IDM_STARTUP) {
+            if (!set_startup_enabled(!is_startup_enabled()))
+                MessageBoxW(w, L"Could not update startup shortcut.", L"boomer", MB_ICONERROR);
+        } else if (LOWORD(wp) == IDM_UPDATE) {
+            perform_update(w, 1);
+        } else if (LOWORD(wp) == IDM_EXIT) {
+            DestroyWindow(w);
+        }
         return 0;
     case WM_MOUSEWHEEL: {
         if (closing || drawing) return 0;
@@ -486,7 +981,10 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         }
         dragging = !drawing;
         SetCapture(w);
-        if (drawing) { draw_line(mx, my, mx, my); repaint_pending = 1; }
+        if (drawing) {
+            draw_line(mx, my, mx, my);
+            repaint_pending = 1;
+        }
         return 0;
     case WM_LBUTTONUP:
         if (drawing) {
@@ -508,9 +1006,9 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (dragging || drawing || shade > 0) repaint_pending = 1;
         return 0;
     }
-    case WM_KEYDOWN:
-        // Ctrl+Z repeats while held, like undo elsewhere; not mid-stroke.
-        if (wp == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+    case WM_KEYDOWN: {
+        int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (wp == 'Z' && ctrl) { // hold Ctrl+Z to keep undoing
             if (!closing && !drawing && undo_stroke()) repaint_pending = 1;
             return 0;
         }
@@ -519,11 +1017,17 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             if (closing) { hide(w); return 0; }
             closing = 1;
             flashlight = dragging = drawing = 0;
+            toast_until = 0;
             ReleaseCapture();
             repaint_pending = 1;
             return 0;
         }
         if (closing || drawing) return 0;
+        if (wp == 'C' && ctrl) {
+            if (copy_view_to_clipboard(w)) show_toast(L"Copied image");
+            repaint_pending = 1;
+            return 0;
+        }
         if (wp == '0' || wp == VK_NUMPAD0) { scale = 1; vx = vy = 0; }
         if (wp == 'F') {
             if (!hdcDim) {
@@ -537,35 +1041,23 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         }
         repaint_pending = 1;
         return 0;
+    }
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(w, &ps);
         if (!hdcBack) { EndPaint(w, &ps); return 0; }
-        PatBlt(hdcBack, 0, 0, sw, sh, BLACKNESS);
-        if (shade == 0) blit(hdcBack, hdcImg);
-        if (shade > 0) { // darkened copy everywhere, then the normal image inside the circle
-            HRGN r = CreateEllipticRgn(mx - (int)radius, my - (int)radius, mx + (int)radius, my + (int)radius);
-            DWORD k = (DWORD)(256 - shade * 192); // 256 = 100%, 64 = 25% brightness
-            // Different animation values can produce the same integer pixels.
-            if (dim_brightness != (int)k) {
-                GdiFlush(); // finish GDI access before touching DIB memory
-                for (size_t i = 0; i < (size_t)sh * sw; i++)
-                    dim[i] = darken(img[i], k);
-                dim_brightness = (int)k;
-            }
-            blit(hdcBack, hdcDim);
-            SelectClipRgn(hdcBack, r);
-            blit(hdcBack, hdcImg);
-            SelectClipRgn(hdcBack, NULL);
-            DeleteObject(r);
-        }
+        render_scene();
+        draw_hud(hdcBack);
         BitBlt(dc, 0, 0, sw, sh, hdcBack, 0, 0, SRCCOPY);
         EndPaint(w, &ps);
         return 0;
     }
     case WM_DESTROY:
+        remove_tray_icon(w);
+        if (tray_icon) { DestroyIcon(tray_icon); tray_icon = NULL; }
+        if (hud_font) { DeleteObject(hud_font); hud_font = NULL; }
         close_dups();
         free_bufs();
         while (ndevs) drop_dev(ndevs - 1);
@@ -666,11 +1158,26 @@ static int self_test(void) {
     for (int i = 0; i < sw * sh; i++) CHECK(img[i] == 0);
     CHECK(!undo_stroke());
     free_bufs();
-    CHECK(!hdcOrig && !segs && !strokes && !nstrokes && !nsegs);
+    CHECK(!hdcOrig && !orig && !segs && !strokes && !nstrokes && !nsegs);
+    // Hotkey parser checks.
+    UINT hm = 0, hv = 0;
+    wchar_t hl[64] = L"";
+    CHECK(parse_hotkey(L"Win+Shift+Z", &hm, &hv, hl, _countof(hl)) && hm == (MOD_WIN | MOD_SHIFT) && hv == 'Z' && !wcscmp(hl, L"Win+Shift+Z"));
+    CHECK(parse_hotkey(L" ctrl + alt + f12 ", &hm, &hv, hl, _countof(hl)) && hm == (MOD_CONTROL | MOD_ALT) && hv == VK_F12 && !wcscmp(hl, L"Ctrl+Alt+F12"));
+    CHECK(parse_hotkey(L"Alt+Space", &hm, &hv, hl, _countof(hl)) && hm == MOD_ALT && hv == VK_SPACE && !wcscmp(hl, L"Alt+Space"));
+    CHECK(!parse_hotkey(L"Z", &hm, &hv, hl, _countof(hl)));
+    CHECK(!parse_hotkey(L"Ctrl+", &hm, &hv, hl, _countof(hl)));
+    CHECK(!parse_hotkey(L"Ctrl+Alt+Nope", &hm, &hv, hl, _countof(hl)));
+    CHECK(!parse_hotkey(L"Ctrl+A+B", &hm, &hv, hl, _countof(hl)));
+    // Version comparison checks.
+    CHECK(is_newer_version("v2.2.1", L"2.2.0"));
+    CHECK(is_newer_version("v3.0.0", L"2.9.9"));
+    CHECK(!is_newer_version("v2.2.0", L"2.2.0"));
+    CHECK(!is_newer_version("v2.1.9", L"2.2.0"));
+    CHECK(!is_newer_version("bad", L"2.2.0"));
     // Exercise both lazy allocation paths and repeated/partial cleanup.
     DWORD before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     for (int pass = 0; pass < 100; pass++) {
-        DWORD *back;
         sw = sh = 16;
         hdcImg = make_dib(sw, sh, &img);
         hdcBack = make_dib(sw, sh, &back);
@@ -681,12 +1188,25 @@ static int self_test(void) {
         }
         free_bufs();
         free_bufs();
-        CHECK(!hdcImg && !hdcDim && !hdcBack && !img && !dim);
+        CHECK(!hdcImg && !hdcDim && !hdcBack && !img && !dim && !back);
     }
     hdcDim = make_dib(16, 16, &dim);
     CHECK(hdcDim);
     free_bufs();
     CHECK(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == before);
+    // Warm up one icon (Windows may allocate a one-time GDI cache), then verify repeated create/destroy leaks nothing.
+    HICON test_icon = create_tray_icon();
+    CHECK(test_icon);
+    DestroyIcon(test_icon);
+    DWORD icon_gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    DWORD icon_user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    for (int pass = 0; pass < 10; pass++) {
+        test_icon = create_tray_icon();
+        CHECK(test_icon);
+        DestroyIcon(test_icon);
+    }
+    CHECK(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == icon_gdi);
+    CHECK(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) == icon_user);
     HANDLE timer = make_frame_timer();
     LARGE_INTEGER due;
     CHECK(timer);
@@ -708,28 +1228,40 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
     HWND w;
     HANDLE frame_timer;
     LARGE_INTEGER frequency, last;
-    int armed = 0, animation_active = 0;
+    int armed = 0, armed_for_toast = 0, animation_active = 0;
     double frame_seconds = 1.0 / 60;
 
-    int argc, test = 0;
+    int argc, test = 0, do_update = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--daemon")) daemon = 1;
         else if (!wcscmp(argv[i], L"--self-test")) test = 1;
-        else {
+        else if (!wcscmp(argv[i], L"--update")) do_update = 1;
+        else if (!wcsncmp(argv[i], L"--hotkey=", 9) || !wcscmp(argv[i], L"--hotkey")) {
+            const wchar_t *spec = (argv[i][8] == L'=') ? argv[i] + 9 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!parse_hotkey(spec, &hotkey_mods, &hotkey_vk, hotkey_label, _countof(hotkey_label))) {
+                LocalFree(argv);
+                MessageBoxW(NULL, L"Invalid --hotkey value. Example: --hotkey=Ctrl+Alt+Z", L"boomer", MB_ICONERROR);
+                return 1;
+            }
+            custom_hotkey = 1;
+        } else {
             LocalFree(argv);
-            MessageBoxW(NULL, L"Usage: boomer.exe [--daemon] [--self-test]", L"boomer", MB_ICONERROR);
+            MessageBoxW(NULL, L"Usage: boomer.exe [--daemon] [--hotkey=Win+Shift+Z] [--update] [--self-test]", L"boomer", MB_ICONERROR);
             return 1;
         }
     }
     LocalFree(argv);
     if (test) return self_test();
+    if (do_update) return perform_update(NULL, 1) ? 0 : 1;
     frame_timer = make_frame_timer();
     if (!frame_timer) return 1;
     QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&last);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); // capture real pixels, not scaled
 
+    wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     wc.lpfnWndProc = wndproc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
@@ -739,12 +1271,15 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
                         0, 0, 1, 1, NULL, NULL, inst, NULL);
     if (!w) { CloseHandle(frame_timer); return 1; }
     if (daemon) {
-        if (!RegisterHotKey(w, 1, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 'Z')) {
-            MessageBoxW(NULL, L"Win+Shift+Z is taken (boomer already running?)", L"boomer", MB_ICONERROR);
+        if (!RegisterHotKey(w, 1, hotkey_mods | MOD_NOREPEAT, hotkey_vk)) {
+            wchar_t err[128];
+            swprintf(err, _countof(err), L"%ls is taken (boomer already running?)", hotkey_label);
+            MessageBoxW(NULL, err, L"boomer", MB_ICONERROR);
             DestroyWindow(w);
             CloseHandle(frame_timer);
             return 1;
         }
+        add_tray_icon(w);
         open_dups(); // warm up the GPU devices so the first popup is instant
         close_dups();
     } else {
@@ -757,22 +1292,35 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        int moving = hdcBack && IsWindowVisible(w) && (repaint_pending || closing || shade != flashlight);
-        if (!moving && armed) { CancelWaitableTimer(frame_timer); armed = 0; }
-        if (!moving) animation_active = 0;
+        int animating = repaint_pending || closing || shade != flashlight;
+        int moving = hdcBack && IsWindowVisible(w) && (animating || toast_until != 0);
+        if (armed && (!moving || (animating && armed_for_toast))) {
+            CancelWaitableTimer(frame_timer);
+            armed = armed_for_toast = 0;
+        }
+        if (!animating) animation_active = 0;
         if (moving && !armed) {
-            if (!animation_active) {
-                DWM_TIMING_INFO timing = {sizeof(timing)};
-                if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &timing)) && timing.qpcRefreshPeriod)
-                    frame_seconds = (double)timing.qpcRefreshPeriod / frequency.QuadPart;
-                frame_seconds = min(max(frame_seconds, 1.0 / 360), 1.0 / 30);
-                QueryPerformanceCounter(&last);
-                animation_active = 1;
+            double remaining;
+            if (animating) {
+                if (!animation_active) {
+                    DWM_TIMING_INFO timing = {sizeof(timing)};
+                    if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &timing)) && timing.qpcRefreshPeriod)
+                        frame_seconds = (double)timing.qpcRefreshPeriod / frequency.QuadPart;
+                    frame_seconds = min(max(frame_seconds, 1.0 / 360), 1.0 / 30);
+                    QueryPerformanceCounter(&last);
+                    animation_active = 1;
+                }
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                // Include painting time in the frame interval; never busy-loop when behind.
+                remaining = frame_seconds - (double)(now.QuadPart - last.QuadPart) / frequency.QuadPart;
+                armed_for_toast = 0;
+            } else {
+                ULONGLONG now_ms = GetTickCount64();
+                remaining = (toast_until > now_ms) ? (double)(toast_until - now_ms) / 1000.0 : 0.001;
+                armed_for_toast = 1;
             }
-            LARGE_INTEGER due, now;
-            QueryPerformanceCounter(&now);
-            // Include painting time in the frame interval; never busy-loop when behind.
-            double remaining = frame_seconds - (double)(now.QuadPart - last.QuadPart) / frequency.QuadPart;
+            LARGE_INTEGER due;
             due.QuadPart = -(LONGLONG)(max(remaining, 0.001) * 10000000);
             if (!SetWaitableTimer(frame_timer, &due, 0, NULL, NULL, FALSE)) {
                 MessageBoxW(w, L"Could not schedule animation frames", L"boomer", MB_ICONERROR);
@@ -789,7 +1337,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
             QueryPerformanceCounter(&now);
             int changed = animate((double)(now.QuadPart - last.QuadPart) / frequency.QuadPart);
             last = now;
-            armed = 0;
+            armed = armed_for_toast = 0;
             if (changed < 0) hide(w);
             else if (changed || repaint_pending) {
                 repaint_pending = 0;

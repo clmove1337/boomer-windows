@@ -37,11 +37,13 @@ Run `build\boomer.exe --self-test` to check geometry, cursor-anchored zoom, zoom
 ## Run
 
 ```bat
-boomer.exe            :: open once, Esc quits
-boomer.exe --daemon   :: stay in the background, pop up on Win+Shift+Z
+boomer.exe                             :: open once, Esc quits
+boomer.exe --daemon                    :: stay in the tray, pop up on Win+Shift+Z
+boomer.exe --daemon --hotkey=Ctrl+Alt+Z :: custom popup hotkey
+boomer.exe --update                    :: check GitHub Releases and update in place
 ```
 
-Boomer zooms a screenshot taken when it opens, like the original, and shows up in screen sharing (Discord, OBS). Each popup takes a fresh screenshot.
+Boomer zooms a screenshot taken when it opens, like the original, and shows up in screen sharing (Discord, OBS). Each popup takes a fresh screenshot. In `--daemon` mode it adds a system tray icon (left-click to zoom, right-click for Zoom / Start with Windows / Check for updates / Exit).
 
 To start the daemon on login, put a shortcut to `boomer.exe --daemon` into `shell:startup`.
 
@@ -53,6 +55,7 @@ To start the daemon on login, put a shortcut to `boomer.exe --daemon` into `shel
 | Left drag | Pan |
 | Alt + left drag | Draw red freehand lines on the screenshot |
 | Ctrl + Z | Undo the latest line (hold to keep undoing) |
+| Ctrl + C | Copy the current zoomed view (with marks) to clipboard |
 | `F` | Toggle flashlight (fades in/out) |
 | Ctrl + wheel | Flashlight radius |
 | `0` | Reset view |

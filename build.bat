@@ -10,7 +10,7 @@ if errorlevel 1 goto missing
 :compile
 if not exist build mkdir build
 if not exist build exit /b 1
-cl /nologo /O2 /W3 /WX src/boomer.c /Fe:build\boomer.exe /Fo:build\ user32.lib gdi32.lib shell32.lib d3d11.lib dxgi.lib dxguid.lib dwmapi.lib /link /SUBSYSTEM:WINDOWS
+cl /nologo /O2 /W3 /WX src/boomer.c /Fe:build\boomer.exe /Fo:build\ user32.lib gdi32.lib shell32.lib ole32.lib winhttp.lib d3d11.lib dxgi.lib dxguid.lib dwmapi.lib /link /SUBSYSTEM:WINDOWS
 exit /b %errorlevel%
 :missing
 echo Microsoft C compiler not found. Install Visual Studio with the Desktop development with C++ workload. 1>&2
