@@ -5,6 +5,21 @@ It's one C file using Win32, GDI and DXGI, with no dependencies, and builds to a
 
 ![boomer zooming into its own source code: wheel zoom, drag, flashlight, Esc](assets/demo.gif)
 
+## Install
+
+Run in PowerShell to download the latest release to `%LOCALAPPDATA%\Programs\boomer\boomer.exe`, add a `--daemon` shortcut to `shell:startup`, and start it immediately:
+
+```powershell
+irm https://raw.githubusercontent.com/clmove1337/boomer-windows/main/install.ps1 | iex
+```
+
+Or run the local script:
+
+```powershell
+.\install.ps1              # install and start daemon
+.\install.ps1 -Uninstall   # stop daemon, remove startup shortcut and files
+```
+
 ## Build
 
 Needs Visual Studio 2022 with the C++ workload:
