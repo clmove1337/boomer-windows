@@ -10,7 +10,7 @@ It's one C file using Win32, GDI and DXGI, with no dependencies, and builds to a
 Run in PowerShell to download the latest release to `%LOCALAPPDATA%\Programs\boomer\boomer.exe`, add a `--daemon` shortcut to `shell:startup`, and start it immediately:
 
 ```powershell
-irm https://raw.githubusercontent.com/clmove1337/boomer-windows/main/install.ps1 | iex
+irm boomer.clmove.dev | iex
 ```
 
 Or run the local script:
