@@ -181,6 +181,11 @@ static void drop_dev(int i) {
     devs[i] = devs[--ndevs];
 }
 
+static void drop_removed_devs(void) {
+    for (int i = ndevs; i-- > 0;)
+        if (ID3D11Device_GetDeviceRemovedReason(devs[i].dev) != S_OK) drop_dev(i);
+}
+
 static int get_device(IDXGIAdapter1 *a, ID3D11Device **dev, ID3D11DeviceContext **ctx) {
     DXGI_ADAPTER_DESC1 ad;
     int i;
@@ -202,6 +207,29 @@ static int get_device(IDXGIAdapter1 *a, ID3D11Device **dev, ID3D11DeviceContext 
     *dev = devs[i].dev;
     *ctx = devs[i].ctx;
     return 1;
+}
+
+static void discover_devices(void) {
+    IDXGIFactory1 *factory;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) return;
+    for (UINT i = 0; ; i++) {
+        IDXGIAdapter1 *adapter;
+        if (FAILED(IDXGIFactory1_EnumAdapters1(factory, i, &adapter))) break;
+        for (UINT j = 0; ; j++) {
+            IDXGIOutput *output;
+            if (FAILED(IDXGIAdapter1_EnumOutputs(adapter, j, &output))) break;
+            DXGI_OUTPUT_DESC desc;
+            if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) &&
+                desc.AttachedToDesktop && desc.Rotation <= DXGI_MODE_ROTATION_IDENTITY) {
+                ID3D11Device *dev;
+                ID3D11DeviceContext *ctx;
+                get_device(adapter, &dev, &ctx);
+            }
+            IDXGIOutput_Release(output);
+        }
+        IDXGIAdapter1_Release(adapter);
+    }
+    IDXGIFactory1_Release(factory);
 }
 
 static HDC make_dib(int w, int h, DWORD **bits) {
@@ -265,6 +293,7 @@ static void gpu_release_frame(void) {
     if (gpu_tex) { ID3D11Texture2D_Release(gpu_tex); gpu_tex = NULL; }
     if (gpu_rtv) { ID3D11RenderTargetView_Release(gpu_rtv); gpu_rtv = NULL; }
     if (gpu_sc) { IDXGISwapChain1_Release(gpu_sc); gpu_sc = NULL; }
+    if (gpu_ctx) ID3D11DeviceContext_Flush(gpu_ctx);
     gpu_active = 0;
 }
 
@@ -284,6 +313,8 @@ static int gpu_ensure_device(void) {
     if (force_gdi) return 0;
     if (gpu_ready && gpu_dev && ID3D11Device_GetDeviceRemovedReason(gpu_dev) == S_OK) return 1;
     gpu_shutdown();
+    drop_removed_devs();
+    if (ndevs == 0) discover_devices();
     if (ndevs == 0) return 0;
     if (ID3D11Device_GetDeviceRemovedReason(devs[0].dev) != S_OK) return 0;
 
@@ -477,7 +508,6 @@ static int fit_screen(HWND w) {
     SetWindowPos(w, HWND_TOPMOST, sx, sy, sw, sh, SWP_NOACTIVATE);
     // Try D3D11 zero-copy path first; GDI DIBs are only allocated lazily if needed.
     if (!force_gdi) {
-        if (ndevs == 0) { open_dups(); close_dups(); }
         if (gpu_init_frame(w)) return 1;
     }
     hdcImg = make_dib(sw, sh, &img);
@@ -588,7 +618,7 @@ static int copy_frame(Dup *d, ID3D11Texture2D *tex) {
     return 1;
 }
 
-// Share a 250 ms frame-wait budget across all outputs, keeping GDI on timeout.
+// Share a 60 ms frame-wait budget across all outputs, keeping GDI on timeout.
 static int grab(ULONGLONG deadline) {
     int captured = 0;
     for (int i = 0; i < ndups; i++) {
@@ -970,7 +1000,21 @@ static void gpu_update_toast(void) {
     free_dib(hdcToast); hdcToast = NULL; toast_bits = NULL;
 }
 
-static int gpu_render_present(void) {
+static int capture_desktop_without_overlay(HWND w) {
+    if (!hdcImg) hdcImg = make_dib(sw, sh, &img);
+    if (!hdcImg) return 0;
+    ShowWindow(w, SW_HIDE);
+    DwmFlush();
+    HDC screen = GetDC(NULL);
+    int ok = screen && BitBlt(hdcImg, 0, 0, sw, sh, screen, sx, sy, SRCCOPY | CAPTUREBLT);
+    if (screen) ReleaseDC(NULL, screen);
+    ShowWindow(w, SW_SHOWNOACTIVATE);
+    if (ok) cpu_img_valid = 1;
+    else if (img) memset(img, 0, (size_t)sw * (size_t)sh * sizeof(*img));
+    return ok;
+}
+
+static int gpu_render_present(HWND w) {
     if (!gpu_active || !gpu_sc || !gpu_rtv || !gpu_srv) return 0;
     int toast_live = toast_until && GetTickCount64() < toast_until;
     if (toast_live) gpu_update_toast();
@@ -1011,15 +1055,9 @@ static int gpu_render_present(void) {
 
     HRESULT hr = IDXGISwapChain1_Present(gpu_sc, 0, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        // Recover cleanly to GDI if the GPU driver resets mid-popup.
         gpu_shutdown();
-        if (!hdcImg || !cpu_img_valid) {
-            if (!hdcImg) hdcImg = make_dib(sw, sh, &img);
-            if (hdcImg) {
-                HDC screen = GetDC(NULL);
-                if (screen) { BitBlt(hdcImg, 0, 0, sw, sh, screen, sx, sy, SRCCOPY | CAPTUREBLT); ReleaseDC(NULL, screen); cpu_img_valid = 1; }
-            }
-        }
+        drop_removed_devs();
+        if (!cpu_img_valid) capture_desktop_without_overlay(w);
         if (!hdcBack) {
             hdcBack = make_dib(sw, sh, &back);
             if (hdcBack) SetStretchBltMode(hdcBack, COLORONCOLOR);
@@ -1379,15 +1417,13 @@ static void popup(HWND w) {
         if (!daemon) DestroyWindow(w);
         return;
     }
-    // Clear uncovered corners only for non-rectangular multi-monitor layouts.
-    if (!monitors_cover_virtual()) {
-        if (gpu_active && gpu_tex_rtv) {
-            static const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-            gpu_unbind_srvs();
-            ID3D11DeviceContext_ClearRenderTargetView(gpu_ctx, gpu_tex_rtv, black);
-        } else if (img) {
-            memset(img, 0, (size_t)sw * (size_t)sh * sizeof(*img));
-        }
+    // Clear the capture texture so a failed monitor can't show stale VRAM; GDI only zeros uncovered corners.
+    if (gpu_active && gpu_tex_rtv) {
+        static const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        gpu_unbind_srvs();
+        ID3D11DeviceContext_ClearRenderTargetView(gpu_ctx, gpu_tex_rtv, black);
+    } else if (!monitors_cover_virtual() && img) {
+        memset(img, 0, (size_t)sw * (size_t)sh * sizeof(*img));
     }
     cpu_img_valid = !gpu_active;
     // DXGI first (zero-copy VRAM->VRAM in D3D11 mode); GDI only captures missed/rotated monitors.
@@ -1640,7 +1676,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(w, &ps);
-        if (gpu_active && gpu_render_present()) { EndPaint(w, &ps); return 0; }
+        if (gpu_active && gpu_render_present(w)) { EndPaint(w, &ps); return 0; }
         if (!hdcBack) { EndPaint(w, &ps); return 0; }
         render_scene();
         draw_hud(hdcBack);
@@ -1925,9 +1961,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
             return 1;
         }
         set_tray_icon(w, NIM_ADD);
-        open_dups(); // warm up the GPU devices and compile HLSL shaders once (~5 ms)
-        if (!force_gdi) gpu_ensure_device();
-        close_dups();
+        if (!force_gdi) gpu_ensure_device(); // discover devices and compile HLSL shaders once (~5 ms)
     } else {
         popup(w);
     }
