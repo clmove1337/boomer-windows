@@ -1,12 +1,13 @@
 // boomer for Windows: zoom into a screenshot of the desktop, pixelated.
 // Drag = pan, Alt+drag = draw, Ctrl+Z = undo, Ctrl+C = copy view, wheel = zoom,
 // F = flashlight, Ctrl+wheel = flashlight size, 0 = reset, Q/Esc = quit.
-// `boomer --daemon [--hotkey=Win+Shift+Z]` stays in the tray and pops up on the hotkey.
+// `boomer --daemon [--hotkey=Win+Shift+Z] [--gdi]` stays in the tray and pops up on the hotkey.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <d3dcompiler.h>
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <math.h>
@@ -24,6 +25,8 @@ static HDC hdcImg, hdcDim, hdcBack;  // screenshot, darkened screenshot, back bu
 static HDC hdcOrig;                  // unmarked screenshot, saved on the first stroke for undo
 static DWORD *img, *dim, *back, *orig;
 static int daemon;
+static int force_gdi;               // --gdi forces the fast GDI renderer instead of D3D11
+static int cpu_img_valid;           // 1 when `img` holds the current screenshot (+ marks)
 static int dim_brightness = -1;     // integer multiplier used for the cached pixels
 static double scale = 1;             // zoom
 static double vx, vy;                // image point shown at window (0,0)
@@ -64,10 +67,98 @@ static HICON tray_icon;
 static int tray_added;
 static UINT wm_taskbar_created;
 
-// Transient HUD toast and shared UI font.
+// Transient HUD toast and shared UI GDI objects (reused across frames).
 static HFONT hud_font;
+static HBRUSH hud_bg_brush;
+static HPEN hud_border_pen;
 static wchar_t toast_text[64];
 static ULONGLONG toast_until;
+static int toast_dirty;
+
+// Monitor layout snapshot collected per popup for targeted GDI fallback.
+typedef struct { int x, y, w, h, captured; } MonRect;
+static MonRect mons[16];
+static int nmons;
+
+// D3D11 zero-copy renderer state (shaders kept on daemon; frame resources freed on hide).
+typedef struct {
+    float screen_w, screen_h;
+    float vx, vy;
+    float mx, my;
+    float inv_scale;
+    float shade;
+    float radius;
+    float toast_on;
+    float pad0, pad1;
+    float toast_x, toast_y, toast_w, toast_h;
+} GpuParams;
+typedef char check_gpu_params_size[(sizeof(GpuParams) % 16 == 0) ? 1 : -1];
+
+#define TOAST_MAX_W 512
+#define TOAST_MAX_H 64
+static ID3D11Device *gpu_dev;
+static ID3D11DeviceContext *gpu_ctx;
+static ID3D11VertexShader *gpu_vs;
+static ID3D11PixelShader *gpu_ps;
+static ID3D11Buffer *gpu_cb;
+static ID3D11SamplerState *gpu_samp;
+static ID3D11RasterizerState *gpu_rs;
+static IDXGISwapChain1 *gpu_sc;
+static ID3D11RenderTargetView *gpu_rtv;
+static ID3D11Texture2D *gpu_tex;
+static ID3D11RenderTargetView *gpu_tex_rtv;
+static ID3D11ShaderResourceView *gpu_srv;
+static ID3D11Texture2D *gpu_toast_tex;
+static ID3D11ShaderResourceView *gpu_toast_srv;
+static HDC hdcToast;
+static DWORD *toast_bits;
+static int toast_x, toast_y, toast_w, toast_h;
+static int gpu_active;              // 1 while a popup renders through D3D11
+static int gpu_ready;               // 1 once shaders + pipeline objects are compiled
+static const char BOOMER_HLSL[] =
+    "cbuffer P : register(b0) {\n"
+    "    float2 screen_size; float2 view_origin;\n"
+    "    float2 cursor; float inv_scale; float shade;\n"
+    "    float radius; float toast_on; float2 pad0;\n"
+    "    float4 toast_rect;\n"
+    "};\n"
+    "Texture2D img_tex : register(t0);\n"
+    "Texture2D toast_tex : register(t1);\n"
+    "SamplerState point_samp : register(s0);\n"
+    "struct VsOut { float4 pos : SV_Position; };\n"
+    "VsOut vs_main(uint id : SV_VertexID) {\n"
+    "    VsOut o;\n"
+    "    o.pos = float4((id == 2) ? 3.0 : -1.0, (id == 1) ? 3.0 : -1.0, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    "float4 ps_main(VsOut i) : SV_Target {\n"
+    "    float2 px = i.pos.xy;\n"
+    "    float2 xy = view_origin + px * inv_scale;\n"
+    "    float3 col = float3(0.0, 0.0, 0.0);\n"
+    "    if (xy.x >= 0.0 && xy.y >= 0.0 && xy.x < screen_size.x && xy.y < screen_size.y) {\n"
+    "        col = img_tex.SampleLevel(point_samp, xy / screen_size, 0.0).rgb;\n"
+    "        if (shade > 0.0) {\n"
+    "            float2 d = px - cursor;\n"
+    "            float dist = sqrt(dot(d, d));\n"
+    "            float inside = 1.0 - smoothstep(max(radius - 1.0, 0.0), radius + 0.5, dist);\n"
+    "            float dim_k = (256.0 - shade * 192.0) / 256.0;\n"
+    "            col *= lerp(dim_k, 1.0, inside);\n"
+    "        }\n"
+    "    }\n"
+    "    if (toast_on > 0.5) {\n"
+    "        float2 rel = (px - toast_rect.xy) / toast_rect.zw;\n"
+    "        if (rel.x >= 0.0 && rel.y >= 0.0 && rel.x <= 1.0 && rel.y <= 1.0) {\n"
+    "            float4 t = toast_tex.SampleLevel(point_samp, rel, 0.0);\n"
+    "            col = lerp(col, t.rgb, t.a);\n"
+    "        }\n"
+    "    }\n"
+    "    return float4(col, 1.0);\n"
+    "}\n";
+
+static void gpu_shutdown(void);
+static void gpu_release_frame(void);
+static int ensure_cpu_img(void);
+static void gpu_upload_rect(int x, int y, int w, int h);
 
 // One Desktop Duplication per monitor; works for fullscreen games where GDI sees black.
 typedef struct {
@@ -84,9 +175,15 @@ static struct { LUID luid; ID3D11Device *dev; ID3D11DeviceContext *ctx; int used
 static int ndevs;
 
 static void drop_dev(int i) {
+    if (gpu_dev && devs[i].dev == gpu_dev) gpu_shutdown();
     ID3D11DeviceContext_Release(devs[i].ctx);
     ID3D11Device_Release(devs[i].dev);
     devs[i] = devs[--ndevs];
+}
+
+static void drop_removed_devs(void) {
+    for (int i = ndevs; i-- > 0;)
+        if (ID3D11Device_GetDeviceRemovedReason(devs[i].dev) != S_OK) drop_dev(i);
 }
 
 static int get_device(IDXGIAdapter1 *a, ID3D11Device **dev, ID3D11DeviceContext **ctx) {
@@ -112,7 +209,31 @@ static int get_device(IDXGIAdapter1 *a, ID3D11Device **dev, ID3D11DeviceContext 
     return 1;
 }
 
+static void discover_devices(void) {
+    IDXGIFactory1 *factory;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) return;
+    for (UINT i = 0; ; i++) {
+        IDXGIAdapter1 *adapter;
+        if (FAILED(IDXGIFactory1_EnumAdapters1(factory, i, &adapter))) break;
+        for (UINT j = 0; ; j++) {
+            IDXGIOutput *output;
+            if (FAILED(IDXGIAdapter1_EnumOutputs(adapter, j, &output))) break;
+            DXGI_OUTPUT_DESC desc;
+            if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) &&
+                desc.AttachedToDesktop && desc.Rotation <= DXGI_MODE_ROTATION_IDENTITY) {
+                ID3D11Device *dev;
+                ID3D11DeviceContext *ctx;
+                get_device(adapter, &dev, &ctx);
+            }
+            IDXGIOutput_Release(output);
+        }
+        IDXGIAdapter1_Release(adapter);
+    }
+    IDXGIFactory1_Release(factory);
+}
+
 static HDC make_dib(int w, int h, DWORD **bits) {
+    if (w <= 0 || h <= 0) { *bits = NULL; return NULL; }
     BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB}};
     HDC dc = CreateCompatibleDC(NULL);
     HBITMAP bitmap;
@@ -138,30 +259,261 @@ static void free_dib(HDC dc) {
 }
 
 static void free_bufs(void) {
+    gpu_release_frame();
     free_dib(hdcImg); free_dib(hdcDim); free_dib(hdcBack); free_dib(hdcOrig);
     hdcImg = hdcDim = hdcBack = hdcOrig = NULL;
     img = dim = back = orig = NULL;
+    cpu_img_valid = 0;
     sw = sh = 0;
     repaint_pending = 0;
     toast_until = 0;
+    toast_dirty = 0;
     // Marks belong to one screenshot.
     free(segs); free(strokes);
     segs = NULL; strokes = NULL;
     nsegs = segcap = nstrokes = strokecap = new_stroke = 0;
 }
 
-// Follow the current monitor layout: allocate buffers and size the window to it.
+static void open_dups(void);
+static void close_dups(void);
+
+static void gpu_release_frame(void) {
+    if (gpu_ctx) {
+        ID3D11ShaderResourceView *null_srvs[2] = {NULL, NULL};
+        ID3D11RenderTargetView *null_rtv = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(gpu_ctx, 0, 2, null_srvs);
+        ID3D11DeviceContext_OMSetRenderTargets(gpu_ctx, 1, &null_rtv, NULL);
+    }
+    if (gpu_toast_srv) { ID3D11ShaderResourceView_Release(gpu_toast_srv); gpu_toast_srv = NULL; }
+    if (gpu_toast_tex) { ID3D11Texture2D_Release(gpu_toast_tex); gpu_toast_tex = NULL; }
+    if (hdcToast) { free_dib(hdcToast); hdcToast = NULL; toast_bits = NULL; }
+    toast_w = toast_h = 0;
+    if (gpu_srv) { ID3D11ShaderResourceView_Release(gpu_srv); gpu_srv = NULL; }
+    if (gpu_tex_rtv) { ID3D11RenderTargetView_Release(gpu_tex_rtv); gpu_tex_rtv = NULL; }
+    if (gpu_tex) { ID3D11Texture2D_Release(gpu_tex); gpu_tex = NULL; }
+    if (gpu_rtv) { ID3D11RenderTargetView_Release(gpu_rtv); gpu_rtv = NULL; }
+    if (gpu_sc) { IDXGISwapChain1_Release(gpu_sc); gpu_sc = NULL; }
+    if (gpu_ctx) ID3D11DeviceContext_Flush(gpu_ctx);
+    gpu_active = 0;
+}
+
+static void gpu_shutdown(void) {
+    gpu_release_frame();
+    if (gpu_rs) { ID3D11RasterizerState_Release(gpu_rs); gpu_rs = NULL; }
+    if (gpu_samp) { ID3D11SamplerState_Release(gpu_samp); gpu_samp = NULL; }
+    if (gpu_cb) { ID3D11Buffer_Release(gpu_cb); gpu_cb = NULL; }
+    if (gpu_ps) { ID3D11PixelShader_Release(gpu_ps); gpu_ps = NULL; }
+    if (gpu_vs) { ID3D11VertexShader_Release(gpu_vs); gpu_vs = NULL; }
+    if (gpu_ctx) { ID3D11DeviceContext_Release(gpu_ctx); gpu_ctx = NULL; }
+    if (gpu_dev) { ID3D11Device_Release(gpu_dev); gpu_dev = NULL; }
+    gpu_ready = 0;
+}
+
+static int gpu_ensure_device(void) {
+    if (force_gdi) return 0;
+    if (gpu_ready && gpu_dev && ID3D11Device_GetDeviceRemovedReason(gpu_dev) == S_OK) return 1;
+    gpu_shutdown();
+    drop_removed_devs();
+    if (ndevs == 0) discover_devices();
+    if (ndevs == 0) return 0;
+    if (ID3D11Device_GetDeviceRemovedReason(devs[0].dev) != S_OK) return 0;
+
+    ID3DBlob *vsb = NULL, *psb = NULL, *err = NULL;
+    HRESULT hr = D3DCompile(BOOMER_HLSL, sizeof(BOOMER_HLSL) - 1, NULL, NULL, NULL,
+                            "vs_main", "vs_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsb, &err);
+    if (err) { ID3D10Blob_Release(err); err = NULL; }
+    if (FAILED(hr) || !vsb) return 0;
+    hr = D3DCompile(BOOMER_HLSL, sizeof(BOOMER_HLSL) - 1, NULL, NULL, NULL,
+                    "ps_main", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psb, &err);
+    if (err) { ID3D10Blob_Release(err); err = NULL; }
+    if (FAILED(hr) || !psb) { ID3D10Blob_Release(vsb); return 0; }
+
+    gpu_dev = devs[0].dev; ID3D11Device_AddRef(gpu_dev);
+    gpu_ctx = devs[0].ctx; ID3D11DeviceContext_AddRef(gpu_ctx);
+
+    D3D11_BUFFER_DESC cbd = {0};
+    cbd.ByteWidth = sizeof(GpuParams);
+    cbd.Usage = D3D11_USAGE_DEFAULT;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+
+    D3D11_SAMPLER_DESC sd = {0};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+
+    D3D11_RASTERIZER_DESC rd = {0};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+
+    int ok = SUCCEEDED(ID3D11Device_CreateVertexShader(gpu_dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), NULL, &gpu_vs)) &&
+             SUCCEEDED(ID3D11Device_CreatePixelShader(gpu_dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb), NULL, &gpu_ps)) &&
+             SUCCEEDED(ID3D11Device_CreateBuffer(gpu_dev, &cbd, NULL, &gpu_cb)) &&
+             SUCCEEDED(ID3D11Device_CreateSamplerState(gpu_dev, &sd, &gpu_samp)) &&
+             SUCCEEDED(ID3D11Device_CreateRasterizerState(gpu_dev, &rd, &gpu_rs));
+    ID3D10Blob_Release(vsb);
+    ID3D10Blob_Release(psb);
+    if (!ok) { gpu_shutdown(); return 0; }
+    gpu_ready = 1;
+    return 1;
+}
+
+static int gpu_init_frame(HWND w) {
+    if (!gpu_ensure_device() || sw <= 0 || sh <= 0) return 0;
+    IDXGIDevice *dxgi_dev = NULL;
+    IDXGIAdapter *adapter = NULL;
+    IDXGIFactory2 *factory2 = NULL;
+    ID3D11Texture2D *back_tex = NULL;
+    int ok = 0;
+
+    if (FAILED(ID3D11Device_QueryInterface(gpu_dev, &IID_IDXGIDevice, (void **)&dxgi_dev))) goto done;
+    if (FAILED(IDXGIDevice_GetAdapter(dxgi_dev, &adapter))) goto done;
+    if (FAILED(IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory2))) goto done;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {0};
+    scd.Width = (UINT)sw;
+    scd.Height = (UINT)sh;
+    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scd.SampleDesc.Count = 1;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 2;
+    scd.Scaling = DXGI_SCALING_STRETCH;
+    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    if (FAILED(IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)gpu_dev, w, &scd, NULL, NULL, &gpu_sc))) goto done;
+    factory2->lpVtbl->MakeWindowAssociation(factory2, w, DXGI_MWA_NO_ALT_ENTER);
+    if (FAILED(IDXGISwapChain1_GetBuffer(gpu_sc, 0, &IID_ID3D11Texture2D, (void **)&back_tex))) goto done;
+    if (FAILED(ID3D11Device_CreateRenderTargetView(gpu_dev, (ID3D11Resource *)back_tex, NULL, &gpu_rtv))) goto done;
+
+    D3D11_TEXTURE2D_DESC td = {0};
+    td.Width = (UINT)sw;
+    td.Height = (UINT)sh;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    if (FAILED(ID3D11Device_CreateTexture2D(gpu_dev, &td, NULL, &gpu_tex))) goto done;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(gpu_dev, (ID3D11Resource *)gpu_tex, NULL, &gpu_srv))) goto done;
+    if (FAILED(ID3D11Device_CreateRenderTargetView(gpu_dev, (ID3D11Resource *)gpu_tex, NULL, &gpu_tex_rtv))) goto done;
+    gpu_active = 1;
+    ok = 1;
+done:
+    if (back_tex) ID3D11Texture2D_Release(back_tex);
+    if (factory2) IDXGIFactory2_Release(factory2);
+    if (adapter) IDXGIAdapter_Release(adapter);
+    if (dxgi_dev) IDXGIDevice_Release(dxgi_dev);
+    if (!ok) gpu_release_frame();
+    return ok;
+}
+
+static void gpu_unbind_srvs(void) {
+    if (gpu_ctx) {
+        ID3D11ShaderResourceView *null_srvs[2] = {NULL, NULL};
+        ID3D11DeviceContext_PSSetShaderResources(gpu_ctx, 0, 2, null_srvs);
+    }
+}
+
+static void gpu_upload_rect(int x, int y, int w, int h) {
+    if (!gpu_active || !gpu_tex || !img) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > sw) w = sw - x;
+    if (y + h > sh) h = sh - y;
+    if (w <= 0 || h <= 0) return;
+    gpu_unbind_srvs();
+    D3D11_BOX box = {(UINT)x, (UINT)y, 0, (UINT)(x + w), (UINT)(y + h), 1};
+    ID3D11DeviceContext_UpdateSubresource(gpu_ctx, (ID3D11Resource *)gpu_tex, 0, &box,
+                                          img + (size_t)y * (size_t)sw + (size_t)x, (UINT)sw * 4, 0);
+}
+
+static int ensure_cpu_img(void) {
+    if (!hdcImg) {
+        hdcImg = make_dib(sw, sh, &img);
+        if (!hdcImg) return 0;
+    }
+    if (cpu_img_valid) return 1;
+    if (!gpu_active || !gpu_tex) return 0;
+    D3D11_TEXTURE2D_DESC td = {0};
+    ID3D11Texture2D_GetDesc(gpu_tex, &td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0;
+    ID3D11Texture2D *stage = NULL;
+    if (FAILED(ID3D11Device_CreateTexture2D(gpu_dev, &td, NULL, &stage))) return 0;
+    ID3D11DeviceContext_CopyResource(gpu_ctx, (ID3D11Resource *)stage, (ID3D11Resource *)gpu_tex);
+    D3D11_MAPPED_SUBRESOURCE map;
+    int ok = 0;
+    if (SUCCEEDED(ID3D11DeviceContext_Map(gpu_ctx, (ID3D11Resource *)stage, 0, D3D11_MAP_READ, 0, &map))) {
+        size_t row_bytes = (size_t)sw * 4;
+        for (int y = 0; y < sh; y++) {
+            memcpy(img + (size_t)y * (size_t)sw, (const BYTE *)map.pData + (size_t)y * map.RowPitch, row_bytes);
+        }
+        ID3D11DeviceContext_Unmap(gpu_ctx, (ID3D11Resource *)stage, 0);
+        cpu_img_valid = 1;
+        ok = 1;
+    }
+    ID3D11Texture2D_Release(stage);
+    return ok;
+}
+
+static BOOL CALLBACK collect_monitor(HMONITOR mon, HDC dc, LPRECT rect, LPARAM data) {
+    UNREFERENCED_PARAMETER(mon);
+    UNREFERENCED_PARAMETER(dc);
+    UNREFERENCED_PARAMETER(data);
+    if (rect && nmons < (int)_countof(mons)) {
+        MonRect *m = &mons[nmons++];
+        m->x = rect->left;
+        m->y = rect->top;
+        m->w = rect->right - rect->left;
+        m->h = rect->bottom - rect->top;
+        m->captured = 0;
+    }
+    return TRUE;
+}
+
+static int monitors_cover_virtual(void) {
+    size_t area = 0;
+    size_t total = (size_t)sw * (size_t)sh;
+    for (int i = 0; i < nmons; i++) {
+        int x0 = mons[i].x - sx, y0 = mons[i].y - sy;
+        if (x0 < 0 || y0 < 0 || x0 >= sw || y0 >= sh) continue;
+        int cw = min(mons[i].w, sw - x0), ch = min(mons[i].h, sh - y0);
+        if (cw > 0 && ch > 0) area += (size_t)cw * (size_t)ch;
+    }
+    return nmons > 0 && area >= total;
+}
+
+static void mark_monitor_captured(int x, int y, int w, int h) {
+    for (int i = 0; i < nmons; i++) {
+        if (mons[i].x == x && mons[i].y == y && mons[i].w == w && mons[i].h == h)
+            mons[i].captured = 1;
+    }
+}
+
+// Follow the current monitor layout: size the window to it and prepare GPU or GDI buffers.
 // Buffers are always free here (hide frees them). Returns 0 if they could not be allocated.
 static int fit_screen(HWND w) {
     sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    if (sw <= 0 || sh <= 0) return 0;
+    nmons = 0;
+    EnumDisplayMonitors(NULL, NULL, collect_monitor, 0);
+    SetWindowPos(w, HWND_TOPMOST, sx, sy, sw, sh, SWP_NOACTIVATE);
+    // Try D3D11 zero-copy path first; GDI DIBs are only allocated lazily if needed.
+    if (!force_gdi) {
+        if (gpu_init_frame(w)) return 1;
+    }
     hdcImg = make_dib(sw, sh, &img);
     hdcBack = make_dib(sw, sh, &back);
     if (!hdcImg || !hdcBack) { free_bufs(); return 0; }
     SetStretchBltMode(hdcBack, COLORONCOLOR); // nearest neighbour = pixelated
-    sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    SetWindowPos(w, HWND_TOPMOST, sx, sy, sw, sh, SWP_NOACTIVATE);
     return 1;
 }
 
@@ -226,13 +578,26 @@ static int clip(int x0, int y0, int tw, int th, int bw, int bh, int *w, int *h) 
     return x0 >= 0 && y0 >= 0 && *w > 0 && *h > 0;
 }
 
-// Copy one screenshot per output; returns 1 on success.
+// Copy one screenshot per output; uses VRAM->VRAM zero-copy on the active GPU device.
 static int copy_frame(Dup *d, ID3D11Texture2D *tex) {
     D3D11_TEXTURE2D_DESC td;
     D3D11_MAPPED_SUBRESOURCE map;
     int x0 = d->x - sx, y0 = d->y - sy, w, h;
     ID3D11Texture2D_GetDesc(tex, &td);
-    if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM || !clip(x0, y0, td.Width, td.Height, sw, sh, &w, &h)) return 0;
+    if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM || td.Width > (UINT)INT_MAX || td.Height > (UINT)INT_MAX ||
+        !clip(x0, y0, (int)td.Width, (int)td.Height, sw, sh, &w, &h)) return 0;
+    if (gpu_active && gpu_tex && d->dev == gpu_dev) {
+        gpu_unbind_srvs();
+        D3D11_BOX src_box = {0, 0, 0, (UINT)w, (UINT)h, 1};
+        ID3D11DeviceContext_CopySubresourceRegion(gpu_ctx, (ID3D11Resource *)gpu_tex, 0,
+                                                (UINT)x0, (UINT)y0, 0, (ID3D11Resource *)tex, 0, &src_box);
+        mark_monitor_captured(d->x, d->y, (int)td.Width, (int)td.Height);
+        return 1;
+    }
+    if (!hdcImg) {
+        hdcImg = make_dib(sw, sh, &img);
+        if (!hdcImg) return 0;
+    }
     if (!d->stage) {
         td.Usage = D3D11_USAGE_STAGING;
         td.BindFlags = 0;
@@ -243,15 +608,17 @@ static int copy_frame(Dup *d, ID3D11Texture2D *tex) {
     ID3D11DeviceContext_CopyResource(d->ctx, (ID3D11Resource *)d->stage, (ID3D11Resource *)tex);
     if (FAILED(ID3D11DeviceContext_Map(d->ctx, (ID3D11Resource *)d->stage, 0, D3D11_MAP_READ, 0, &map))) return 0;
     for (int y = 0; y < h; y++) {
-        DWORD *dst = img + (size_t)(y0 + y) * sw + x0;
-        BYTE *src = (BYTE *)map.pData + (size_t)y * map.RowPitch;
+        DWORD *dst = img + (size_t)(y0 + y) * (size_t)sw + (size_t)x0;
+        const BYTE *src = (const BYTE *)map.pData + (size_t)y * map.RowPitch;
         memcpy(dst, src, (size_t)w * 4);
     }
     ID3D11DeviceContext_Unmap(d->ctx, (ID3D11Resource *)d->stage, 0);
+    if (gpu_active) gpu_upload_rect(x0, y0, w, h);
+    mark_monitor_captured(d->x, d->y, (int)td.Width, (int)td.Height);
     return 1;
 }
 
-// Share a 250 ms frame-wait budget across all outputs, keeping GDI on timeout.
+// Share a 60 ms frame-wait budget across all outputs, keeping GDI on timeout.
 static int grab(ULONGLONG deadline) {
     int captured = 0;
     for (int i = 0; i < ndups; i++) {
@@ -299,6 +666,40 @@ static int view_rect(int imgw, int winw, double v, double s, int *src0, int *src
     return 1;
 }
 
+static int covers_screen(int dx, int dy, int dw, int dh, int bw, int bh) {
+    return dx <= 0 && dy <= 0 && dx + dw >= bw && dy + dh >= bh;
+}
+
+// Compute up to 4 non-overlapping black border strips around (dx,dy,dw,dh) inside (0,0,bw,bh).
+static int border_rects(int dx, int dy, int dw, int dh, int bw, int bh, RECT out[4]) {
+    int n = 0;
+    int l = max(dx, 0), t = max(dy, 0);
+    int r = min(dx + dw, bw), b = min(dy + dh, bh);
+    if (r <= l || b <= t) {
+        if (bw > 0 && bh > 0) { RECT full = {0, 0, bw, bh}; out[n++] = full; }
+        return n;
+    }
+    if (t > 0) { RECT top = {0, 0, bw, t}; out[n++] = top; }
+    if (b < bh) { RECT bot = {0, b, bw, bh}; out[n++] = bot; }
+    if (l > 0) { RECT left = {0, t, l, b}; out[n++] = left; }
+    if (r < bw) { RECT right = {r, t, bw, b}; out[n++] = right; }
+    return n;
+}
+
+static void clear_borders(HDC dst) {
+    int x, w, dx, dw, y, h, dy, dh;
+    if (!view_rect(sw, sw, vx, scale, &x, &w, &dx, &dw) ||
+        !view_rect(sh, sh, vy, scale, &y, &h, &dy, &dh)) {
+        PatBlt(dst, 0, 0, sw, sh, BLACKNESS);
+        return;
+    }
+    if (covers_screen(dx, dy, dw, dh, sw, sh)) return;
+    RECT strips[4];
+    int n = border_rects(dx, dy, dw, dh, sw, sh, strips);
+    for (int i = 0; i < n; i++)
+        PatBlt(dst, strips[i].left, strips[i].top, strips[i].right - strips[i].left, strips[i].bottom - strips[i].top, BLACKNESS);
+}
+
 static void blit(HDC dst, HDC src) {
     int x, w, dx, dw, y, h, dy, dh;
     if (view_rect(sw, sw, vx, scale, &x, &w, &dx, &dw) &&
@@ -317,6 +718,24 @@ static void zoom_to(double s) {
 static DWORD darken(DWORD pixel, DWORD brightness) {
     return ((pixel & 0xff00ff) * brightness >> 8 & 0xff00ff) |
            ((pixel & 0x00ff00) * brightness >> 8 & 0x00ff00);
+}
+
+// Non-aliasing loop so MSVC /O2 /arch:AVX2 auto-vectorizes across full 4K rows.
+static void darken_buf(DWORD *__restrict dst, const DWORD *__restrict src, size_t count, DWORD brightness) {
+    for (size_t i = 0; i < count; i++)
+        dst[i] = ((src[i] & 0xff00ffu) * brightness >> 8 & 0xff00ffu) |
+                 ((src[i] & 0x00ff00u) * brightness >> 8 & 0x00ff00u);
+}
+
+static void seg_dirty_rect(const Seg *s, int bw, int bh, int *rx, int *ry, int *rw, int *rh) {
+    int pad = s->width + 2;
+    int x0 = max(min(s->x0, s->x1) - pad, 0);
+    int y0 = max(min(s->y0, s->y1) - pad, 0);
+    int x1 = min(max(s->x0, s->x1) + pad + 1, bw);
+    int y1 = min(max(s->y0, s->y1) + pad + 1, bh);
+    *rx = x0; *ry = y0;
+    *rw = max(x1 - x0, 0);
+    *rh = max(y1 - y0, 0);
 }
 
 // Paint segments [from, to) into the screenshot, reusing the pen while width stays the same.
@@ -363,6 +782,8 @@ static int grow(void **p, int *cap, size_t size, int need) {
 
 // Start an undoable stroke. The first one saves the unmarked screenshot to restore from.
 static int begin_stroke(void) {
+    if (gpu_active && !ensure_cpu_img()) return 0;
+    if (!hdcImg) return 0;
     if (!hdcOrig) {
         hdcOrig = make_dib(sw, sh, &orig);
         if (!hdcOrig) return 0;
@@ -384,6 +805,7 @@ static int undo_stroke(void) {
     new_stroke = 0;
     BitBlt(hdcImg, 0, 0, sw, sh, hdcOrig, 0, 0, SRCCOPY);
     paint_segs(0, nsegs);
+    if (gpu_active) { GdiFlush(); gpu_upload_rect(0, 0, sw, sh); }
     dim_brightness = -1;
     return 1;
 }
@@ -406,28 +828,38 @@ static void draw_line(int x0, int y0, int x1, int y1) {
     Seg s = {(int)lround(ax), (int)lround(ay), (int)lround(bx), (int)lround(by), width};
     segs[nsegs++] = s;
     paint_segs(nsegs - 1, nsegs);
+    if (gpu_active) {
+        int rx, ry, rw, rh;
+        GdiFlush();
+        seg_dirty_rect(&s, sw, sh, &rx, &ry, &rw, &rh);
+        gpu_upload_rect(rx, ry, rw, rh);
+    }
 }
 
 static void show_toast(const wchar_t *msg) {
     wcsncpy_s(toast_text, _countof(toast_text), msg, _TRUNCATE);
     toast_until = GetTickCount64() + 1200;
+    toast_dirty = 1;
 }
 
 static void render_scene(void) {
-    if (!hdcBack) return;
-    PatBlt(hdcBack, 0, 0, sw, sh, BLACKNESS);
-    if (shade == 0) blit(hdcBack, hdcImg);
-    if (shade > 0) { // darkened copy everywhere, then the normal image inside the circle
-        HRGN r = CreateEllipticRgn(mx - (int)radius, my - (int)radius, mx + (int)radius, my + (int)radius);
-        DWORD k = (DWORD)(256 - shade * 192); // 256 = 100%, 64 = 25% brightness
-        // Different animation values can produce the same integer pixels.
-        if (dim_brightness != (int)k) {
-            GdiFlush(); // finish GDI access before touching DIB memory
-            for (size_t i = 0; i < (size_t)sh * sw; i++)
-                dim[i] = darken(img[i], k);
-            dim_brightness = (int)k;
-        }
-        blit(hdcBack, hdcDim);
+    if (!hdcBack || !hdcImg) return;
+    clear_borders(hdcBack);
+    if (shade == 0) { blit(hdcBack, hdcImg); return; }
+    if (!hdcDim) {
+        hdcDim = make_dib(sw, sh, &dim);
+        if (!hdcDim) { blit(hdcBack, hdcImg); return; }
+    }
+    DWORD k = (DWORD)(256 - shade * 192); // 256 = 100%, 64 = 25% brightness
+    // Different animation values can produce the same integer pixels.
+    if (dim_brightness != (int)k) {
+        GdiFlush(); // finish GDI access before touching DIB memory
+        darken_buf(dim, img, (size_t)sh * (size_t)sw, k);
+        dim_brightness = (int)k;
+    }
+    blit(hdcBack, hdcDim);
+    HRGN r = CreateEllipticRgn(mx - (int)radius, my - (int)radius, mx + (int)radius, my + (int)radius);
+    if (r) {
         SelectClipRgn(hdcBack, r);
         blit(hdcBack, hdcImg);
         SelectClipRgn(hdcBack, NULL);
@@ -436,11 +868,19 @@ static void render_scene(void) {
 }
 
 static int copy_view_to_clipboard(HWND w) {
-    if (!hdcBack || !back || sw <= 0 || sh <= 0) return 0;
+    if (sw <= 0 || sh <= 0) return 0;
+    if (gpu_active && !ensure_cpu_img()) return 0;
+    if (!hdcBack) {
+        hdcBack = make_dib(sw, sh, &back);
+        if (!hdcBack) return 0;
+        SetStretchBltMode(hdcBack, COLORONCOLOR);
+    }
+    if (!back || !hdcImg) return 0;
+    size_t row_bytes = (size_t)sw * 4;
+    if ((size_t)sh > ((size_t)UINT_MAX - sizeof(BITMAPINFOHEADER)) / row_bytes) return 0;
+    size_t img_bytes = row_bytes * (size_t)sh;
     render_scene();
     GdiFlush();
-    size_t row_bytes = (size_t)sw * 4;
-    size_t img_bytes = row_bytes * (size_t)sh;
     HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + img_bytes);
     if (!hmem) return 0;
     BYTE *ptr = (BYTE *)GlobalLock(hmem);
@@ -477,16 +917,154 @@ static void ensure_hud_font(void) {
     }
 }
 
+static void ensure_hud_objects(void) {
+    if (!hud_bg_brush) hud_bg_brush = CreateSolidBrush(RGB(24, 24, 28));
+    if (!hud_border_pen) hud_border_pen = CreatePen(PS_SOLID, 1, RGB(80, 80, 92));
+}
+
+static void free_hud_objects(void) {
+    if (hud_border_pen) { DeleteObject(hud_border_pen); hud_border_pen = NULL; }
+    if (hud_bg_brush) { DeleteObject(hud_bg_brush); hud_bg_brush = NULL; }
+    if (hud_font) { DeleteObject(hud_font); hud_font = NULL; }
+}
+
 static void draw_pill(HDC dc, int x, int y, int w, int h) {
-    HBRUSH bg = CreateSolidBrush(RGB(24, 24, 28));
-    HPEN border = CreatePen(PS_SOLID, 1, RGB(80, 80, 92));
-    HGDIOBJ ob = bg ? SelectObject(dc, bg) : NULL;
-    HGDIOBJ op = border ? SelectObject(dc, border) : NULL;
+    ensure_hud_objects();
+    HGDIOBJ ob = hud_bg_brush ? SelectObject(dc, hud_bg_brush) : NULL;
+    HGDIOBJ op = hud_border_pen ? SelectObject(dc, hud_border_pen) : NULL;
     RoundRect(dc, x, y, x + w, y + h, 10, 10);
     if (op && op != HGDI_ERROR) SelectObject(dc, op);
     if (ob && ob != HGDI_ERROR) SelectObject(dc, ob);
-    if (border) DeleteObject(border);
-    if (bg) DeleteObject(bg);
+}
+
+static void gpu_update_toast(void) {
+    if (!gpu_active || !toast_dirty) return;
+    toast_dirty = 0;
+    if (gpu_toast_srv) { ID3D11ShaderResourceView_Release(gpu_toast_srv); gpu_toast_srv = NULL; }
+    if (gpu_toast_tex) { ID3D11Texture2D_Release(gpu_toast_tex); gpu_toast_tex = NULL; }
+    if (hdcToast) { free_dib(hdcToast); hdcToast = NULL; toast_bits = NULL; }
+    toast_w = toast_h = 0;
+    size_t tlen = wcslen(toast_text);
+    if (!tlen) return;
+
+    ensure_hud_font();
+    HDC measure = CreateCompatibleDC(NULL);
+    if (!measure) return;
+    HGDIOBJ old_f = hud_font ? SelectObject(measure, hud_font) : NULL;
+    SIZE sz = {0};
+    GetTextExtentPoint32W(measure, toast_text, (int)tlen, &sz);
+    if (old_f && old_f != HGDI_ERROR) SelectObject(measure, old_f);
+    DeleteDC(measure);
+
+    int pad_x = 14, pad_y = 7;
+    int bw = min(max(sz.cx + pad_x * 2, 1), TOAST_MAX_W);
+    int bh = min(max(sz.cy + pad_y * 2, 1), TOAST_MAX_H);
+    hdcToast = make_dib(bw, bh, &toast_bits);
+    if (!hdcToast || !toast_bits) return;
+    memset(toast_bits, 0, (size_t)bw * (size_t)bh * sizeof(DWORD));
+    draw_pill(hdcToast, 0, 0, bw, bh);
+    old_f = hud_font ? SelectObject(hdcToast, hud_font) : NULL;
+    int old_bk = SetBkMode(hdcToast, TRANSPARENT);
+    COLORREF old_tc = SetTextColor(hdcToast, RGB(240, 240, 245));
+    TextOutW(hdcToast, pad_x, pad_y, toast_text, (int)tlen);
+    SetTextColor(hdcToast, old_tc);
+    SetBkMode(hdcToast, old_bk);
+    if (old_f && old_f != HGDI_ERROR) SelectObject(hdcToast, old_f);
+    GdiFlush();
+    // GDI zeroes the alpha byte: restore opaque alpha inside the pill, keep corners transparent.
+    size_t npx = (size_t)bw * (size_t)bh;
+    for (size_t i = 0; i < npx; i++)
+        if ((toast_bits[i] & 0x00FFFFFFu) != 0) toast_bits[i] |= 0xFF000000u;
+
+    D3D11_TEXTURE2D_DESC td = {0};
+    td.Width = (UINT)bw;
+    td.Height = (UINT)bh;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init = {toast_bits, (UINT)bw * 4, 0};
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(gpu_dev, &td, &init, &gpu_toast_tex)) &&
+        SUCCEEDED(ID3D11Device_CreateShaderResourceView(gpu_dev, (ID3D11Resource *)gpu_toast_tex, NULL, &gpu_toast_srv))) {
+        int prim_w = GetSystemMetrics(SM_CXSCREEN);
+        toast_x = max(-sx + (prim_w - bw) / 2, 8);
+        toast_y = max(-sy + 20, 8);
+        toast_w = bw;
+        toast_h = bh;
+    } else {
+        if (gpu_toast_srv) { ID3D11ShaderResourceView_Release(gpu_toast_srv); gpu_toast_srv = NULL; }
+        if (gpu_toast_tex) { ID3D11Texture2D_Release(gpu_toast_tex); gpu_toast_tex = NULL; }
+    }
+    free_dib(hdcToast); hdcToast = NULL; toast_bits = NULL;
+}
+
+static int capture_desktop_without_overlay(HWND w) {
+    if (!hdcImg) hdcImg = make_dib(sw, sh, &img);
+    if (!hdcImg) return 0;
+    ShowWindow(w, SW_HIDE);
+    DwmFlush();
+    HDC screen = GetDC(NULL);
+    int ok = screen && BitBlt(hdcImg, 0, 0, sw, sh, screen, sx, sy, SRCCOPY | CAPTUREBLT);
+    if (screen) ReleaseDC(NULL, screen);
+    ShowWindow(w, SW_SHOWNOACTIVATE);
+    if (ok) cpu_img_valid = 1;
+    else if (img) memset(img, 0, (size_t)sw * (size_t)sh * sizeof(*img));
+    return ok;
+}
+
+static int gpu_render_present(HWND w) {
+    if (!gpu_active || !gpu_sc || !gpu_rtv || !gpu_srv) return 0;
+    int toast_live = toast_until && GetTickCount64() < toast_until;
+    if (toast_live) gpu_update_toast();
+
+    GpuParams params = {0};
+    params.screen_w = (float)sw;
+    params.screen_h = (float)sh;
+    params.vx = (float)vx;
+    params.vy = (float)vy;
+    params.mx = (float)mx;
+    params.my = (float)my;
+    params.inv_scale = (float)(1.0 / scale);
+    params.shade = (float)shade;
+    params.radius = (float)radius;
+    if (toast_live && gpu_toast_srv && toast_w > 0 && toast_h > 0) {
+        params.toast_on = 1.0f;
+        params.toast_x = (float)toast_x;
+        params.toast_y = (float)toast_y;
+        params.toast_w = (float)toast_w;
+        params.toast_h = (float)toast_h;
+    }
+    ID3D11DeviceContext_UpdateSubresource(gpu_ctx, (ID3D11Resource *)gpu_cb, 0, NULL, &params, 0, 0);
+
+    D3D11_VIEWPORT vp = {0.0f, 0.0f, (float)sw, (float)sh, 0.0f, 1.0f};
+    ID3D11ShaderResourceView *srvs[2] = {gpu_srv, toast_live ? gpu_toast_srv : NULL};
+    ID3D11DeviceContext_OMSetRenderTargets(gpu_ctx, 1, &gpu_rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(gpu_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetState(gpu_ctx, gpu_rs);
+    ID3D11DeviceContext_IASetInputLayout(gpu_ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(gpu_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(gpu_ctx, gpu_vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(gpu_ctx, gpu_ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(gpu_ctx, 0, 1, &gpu_cb);
+    ID3D11DeviceContext_PSSetSamplers(gpu_ctx, 0, 1, &gpu_samp);
+    ID3D11DeviceContext_PSSetShaderResources(gpu_ctx, 0, 2, srvs);
+    ID3D11DeviceContext_Draw(gpu_ctx, 3, 0);
+    gpu_unbind_srvs();
+
+    HRESULT hr = IDXGISwapChain1_Present(gpu_sc, 0, 0);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        gpu_shutdown();
+        drop_removed_devs();
+        if (!cpu_img_valid) capture_desktop_without_overlay(w);
+        if (!hdcBack) {
+            hdcBack = make_dib(sw, sh, &back);
+            if (hdcBack) SetStretchBltMode(hdcBack, COLORONCOLOR);
+        }
+        return 0;
+    }
+    return 1;
 }
 
 static void draw_hud(HDC dc) {
@@ -768,8 +1346,12 @@ static int apply_download(HWND w, const UpdateReply *reply) {
     }
     wchar_t arguments[128] = L"";
     if (daemon) {
-        if (hotkey_override) swprintf(arguments, _countof(arguments), L"--daemon --hotkey=%ls", hotkey_label);
+        if (hotkey_override && force_gdi) swprintf(arguments, _countof(arguments), L"--daemon --gdi --hotkey=%ls", hotkey_label);
+        else if (hotkey_override) swprintf(arguments, _countof(arguments), L"--daemon --hotkey=%ls", hotkey_label);
+        else if (force_gdi) wcscpy_s(arguments, _countof(arguments), L"--daemon --gdi");
         else wcscpy_s(arguments, _countof(arguments), L"--daemon");
+    } else if (force_gdi) {
+        wcscpy_s(arguments, _countof(arguments), L"--gdi");
     }
     if (!update_launch(reply, arguments)) {
         MessageBoxW(w, L"Could not prepare the update. Check that the installation folder is writable.",
@@ -835,17 +1417,50 @@ static void popup(HWND w) {
         if (!daemon) DestroyWindow(w);
         return;
     }
-    // GDI first as a fallback for monitors DXGI can't duplicate, then DXGI on top.
-    memset(img, 0, (size_t)sw * sh * sizeof(*img));
-    screen = GetDC(NULL);
-    if (screen) {
-        captured = BitBlt(hdcImg, 0, 0, sw, sh, screen, sx, sy, SRCCOPY | CAPTUREBLT);
-        ReleaseDC(NULL, screen);
+    // Clear the capture texture so a failed monitor can't show stale VRAM; GDI only zeros uncovered corners.
+    if (gpu_active && gpu_tex_rtv) {
+        static const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        gpu_unbind_srvs();
+        ID3D11DeviceContext_ClearRenderTargetView(gpu_ctx, gpu_tex_rtv, black);
+    } else if (!monitors_cover_virtual() && img) {
+        memset(img, 0, (size_t)sw * (size_t)sh * sizeof(*img));
     }
+    cpu_img_valid = !gpu_active;
+    // DXGI first (zero-copy VRAM->VRAM in D3D11 mode); GDI only captures missed/rotated monitors.
     open_dups();
-    deadline = GetTickCount64() + 250;
+    deadline = GetTickCount64() + 60;
     do { captured |= grab(deadline); } while (waiting() && GetTickCount64() < deadline);
     close_dups();
+
+    int need_gdi = 0;
+    for (int i = 0; i < nmons; i++) if (!mons[i].captured) { need_gdi = 1; break; }
+    if (nmons == 0 && !captured) need_gdi = 1;
+    if (need_gdi) {
+        if (!hdcImg) hdcImg = make_dib(sw, sh, &img);
+        screen = hdcImg ? GetDC(NULL) : NULL;
+        if (screen) {
+            if (nmons == 0) {
+                if (BitBlt(hdcImg, 0, 0, sw, sh, screen, sx, sy, SRCCOPY | CAPTUREBLT)) {
+                    if (gpu_active) { GdiFlush(); gpu_upload_rect(0, 0, sw, sh); }
+                    captured = 1;
+                }
+            } else {
+                for (int i = 0; i < nmons; i++) {
+                    if (mons[i].captured) continue;
+                    int mx0 = mons[i].x - sx, my0 = mons[i].y - sy, mw, mh;
+                    if (!clip(mx0, my0, mons[i].w, mons[i].h, sw, sh, &mw, &mh)) continue;
+                    if (BitBlt(hdcImg, mx0, my0, mw, mh, screen, mons[i].x, mons[i].y, SRCCOPY | CAPTUREBLT)) {
+                        if (gpu_active) { GdiFlush(); gpu_upload_rect(mx0, my0, mw, mh); }
+                        mons[i].captured = 1;
+                        captured = 1;
+                    }
+                }
+            }
+            ReleaseDC(NULL, screen);
+        }
+    }
+    // If every monitor came through DXGI zero-copy, cpu_img_valid stays 0 until Alt+drag or Ctrl+C.
+    if (gpu_active) cpu_img_valid = 0;
     if (!captured) {
         free_bufs();
         MessageBoxW(NULL, L"Could not capture the desktop. Try again after unlocking the screen.", L"boomer", MB_ICONERROR);
@@ -1044,7 +1659,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         }
         if (wp == '0' || wp == VK_NUMPAD0) { scale = 1; vx = vy = 0; }
         if (wp == 'F') {
-            if (!hdcDim) {
+            if (!gpu_active && !hdcDim) {
                 hdcDim = make_dib(sw, sh, &dim);
                 if (!hdcDim) {
                     MessageBoxW(w, L"Not enough memory for the flashlight", L"boomer", MB_ICONERROR);
@@ -1061,6 +1676,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(w, &ps);
+        if (gpu_active && gpu_render_present(w)) { EndPaint(w, &ps); return 0; }
         if (!hdcBack) { EndPaint(w, &ps); return 0; }
         render_scene();
         draw_hud(hdcBack);
@@ -1072,9 +1688,10 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (daemon) UnregisterHotKey(w, hotkey_id);
         remove_tray_icon(w);
         if (tray_icon) { DestroyIcon(tray_icon); tray_icon = NULL; }
-        if (hud_font) { DeleteObject(hud_font); hud_font = NULL; }
+        free_hud_objects();
         close_dups();
         free_bufs();
+        gpu_shutdown();
         while (ndevs) drop_dev(ndevs - 1);
         PostQuitMessage(0);
         return 0;
@@ -1184,6 +1801,47 @@ static int self_test(void) {
     CHECK(!parse_hotkey(L"Ctrl+", &hm, &hv, hl, _countof(hl)));
     CHECK(!parse_hotkey(L"Ctrl+Alt+Nope", &hm, &hv, hl, _countof(hl)));
     CHECK(!parse_hotkey(L"Ctrl+A+B", &hm, &hv, hl, _countof(hl)));
+    // Verify vectorized darken_buf matches darken() on every brightness step.
+    DWORD src_px[256], dst_px[256];
+    for (DWORD i = 0; i < 256; i++) src_px[i] = 0xff000000u | (i << 16) | ((255 - i) << 8) | ((i * 73) & 255);
+    for (DWORD k = 64; k <= 256; k += 16) {
+        darken_buf(dst_px, src_px, 256, k);
+        for (DWORD i = 0; i < 256; i++) CHECK(dst_px[i] == darken(src_px[i], k));
+    }
+    // Verify covers_screen & border_rects tile the uncovered area exactly without overlap.
+    CHECK(covers_screen(0, 0, 100, 100, 100, 100));
+    CHECK(covers_screen(-10, -5, 120, 120, 100, 100));
+    CHECK(!covers_screen(1, 0, 100, 100, 100, 100));
+    RECT br[4];
+    int bn = border_rects(10, 20, 50, 40, 100, 100, br);
+    CHECK(bn == 4);
+    int border_area = 0;
+    for (int i = 0; i < bn; i++) border_area += (br[i].right - br[i].left) * (br[i].bottom - br[i].top);
+    CHECK(border_area == 100 * 100 - 50 * 40);
+    CHECK(border_rects(200, 200, 10, 10, 100, 100, br) == 1 && br[0].right == 100 && br[0].bottom == 100);
+    // Verify dirty-rect clamping for partial GPU uploads.
+    Seg ds = {10, 12, 20, 15, 3};
+    int rx, ry, rw, rh;
+    seg_dirty_rect(&ds, 100, 100, &rx, &ry, &rw, &rh);
+    CHECK(rx == 5 && ry == 7 && rw == 21 && rh == 14);
+    // Verify cached HUD GDI objects reuse the same handles and do not leak over 100 cycles.
+    ensure_hud_objects();
+    CHECK(hud_bg_brush && hud_border_pen);
+    HBRUSH hud_b0 = hud_bg_brush;
+    HPEN hud_p0 = hud_border_pen;
+    ensure_hud_objects();
+    CHECK(hud_bg_brush == hud_b0 && hud_border_pen == hud_p0);
+    free_hud_objects();
+    CHECK(!hud_bg_brush && !hud_border_pen && !hud_font);
+    GdiFlush();
+    DWORD hud_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    for (int pass = 0; pass < 100; pass++) {
+        ensure_hud_objects();
+        CHECK(hud_bg_brush && hud_border_pen);
+        free_hud_objects();
+    }
+    GdiFlush();
+    CHECK(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= hud_before + 2);
     int update_test = update_self_test();
     if (update_test) return 10000 + update_test;
     // Exercise both lazy allocation paths and repeated/partial cleanup.
@@ -1256,6 +1914,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
         if (!wcscmp(argv[i], L"--daemon")) daemon = 1;
         else if (!wcscmp(argv[i], L"--self-test")) test = 1;
         else if (!wcscmp(argv[i], L"--update")) do_update = 1;
+        else if (!wcscmp(argv[i], L"--gdi")) force_gdi = 1;
         else if (!wcsncmp(argv[i], L"--update-ready=", 15)) {
             update_ready = update_ready_handle(argv[i] + 15);
             if (!update_ready) { LocalFree(argv); return 1; }
@@ -1270,7 +1929,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
             hotkey_override = 1;
         } else {
             LocalFree(argv);
-            MessageBoxW(NULL, L"Usage: boomer.exe [--daemon] [--hotkey=Win+Shift+Z] [--update] [--self-test]", L"boomer", MB_ICONERROR);
+            MessageBoxW(NULL, L"Usage: boomer.exe [--daemon] [--gdi] [--hotkey=Win+Shift+Z] [--update] [--self-test]", L"boomer", MB_ICONERROR);
             return 1;
         }
     }
@@ -1302,8 +1961,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
             return 1;
         }
         set_tray_icon(w, NIM_ADD);
-        open_dups(); // warm up the GPU devices so the first popup is instant
-        close_dups();
+        if (!force_gdi) gpu_ensure_device(); // discover devices and compile HLSL shaders once (~5 ms)
     } else {
         popup(w);
     }
@@ -1322,7 +1980,7 @@ int WINAPI WinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prevInst, _In_ LPSTR 
             DispatchMessageW(&msg);
         }
         int animating = repaint_pending || closing || shade != flashlight;
-        int moving = hdcBack && IsWindowVisible(w) && (animating || toast_until != 0);
+        int moving = (gpu_active || hdcBack) && IsWindowVisible(w) && (animating || toast_until != 0);
         if (armed && (!moving || (animating && armed_for_toast))) {
             CancelWaitableTimer(frame_timer);
             armed = armed_for_toast = 0;

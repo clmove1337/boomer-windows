@@ -6,6 +6,7 @@ if errorlevel 1 exit /b 1
 start "" /wait build\boomer.exe --self-test
 if errorlevel 1 goto failed
 rem Verify checks remain active in release builds and run MSVC's static analyzer.
+set "BOOMER_NO_LTCG=1"
 set "CL=%CL% /DNDEBUG /analyze"
 call build.bat
 if errorlevel 1 exit /b 1
